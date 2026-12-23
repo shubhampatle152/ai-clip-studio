@@ -25,7 +25,7 @@ export default function LoginPage() {
       const { error } = await supabase.auth.signInWithOtp({
         email: normalizedEmail,
         options: {
-          emailRedirectTo: `${window.location.origin}/auth/confirm`,
+          emailRedirectTo: "https://ai-clip-studio-shubhampatles-projects.vercel.app/auth/confirm",
         },
       });
 
