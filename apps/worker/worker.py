@@ -10,6 +10,7 @@ from pathlib import Path
 import numpy as np
 from faster_whisper import WhisperModel
 from supabase import create_client
+from ingestion import download_authorized_direct_url
 
 SUPABASE_URL = os.environ["SUPABASE_URL"].rstrip("/")
 SUPABASE_SERVICE_ROLE_KEY = os.environ["SUPABASE_SERVICE_ROLE_KEY"]
@@ -56,21 +57,24 @@ def claim_job():
     return claimed[0] if claimed else None
 
 def download_source(job, target):
-    source = job.get("source_url") or ""
-    if not source.startswith("storage://"):
+    source = (job.get("source_url") or "").strip()
+    if source.startswith("storage://"):
+        object_path = source[len("storage://"):]
+        if not object_path or object_path.startswith("/") or ".." in Path(object_path).parts:
+            raise RuntimeError("The stored source-video path is invalid.")
+        data = supabase.storage.from_(SOURCE_BUCKET).download(object_path)
+        if len(data) > MAX_SOURCE_BYTES:
+            raise RuntimeError("The source video exceeds the worker size limit.")
+        target.write_bytes(data)
+    elif source.startswith("https://"):
+        download_authorized_direct_url(source, target, MAX_SOURCE_BYTES)
+    else:
         raise RuntimeError(
-            "This worker currently processes uploaded source videos. "
-            "For platform links, upload the video file or provide an authorized direct video file URL."
+            "Unsupported source. Use a private Storage upload or a public HTTPS direct video-file URL. "
+            "YouTube/Twitch watch-page links require a platform-approved or owner-authorized integration."
         )
-    object_path = source[len("storage://"):]
-    if not object_path or object_path.startswith("/") or ".." in Path(object_path).parts:
-        raise RuntimeError("The stored source-video path is invalid.")
-    data = supabase.storage.from_(SOURCE_BUCKET).download(object_path)
-    if len(data) > MAX_SOURCE_BYTES:
-        raise RuntimeError("The source video exceeds the worker size limit.")
-    target.write_bytes(data)
     if not target.exists() or target.stat().st_size == 0:
-        raise RuntimeError("The source video could not be downloaded from private storage.")
+        raise RuntimeError("The source video could not be retrieved.")
 
 def media_duration(path):
     raw = run(["ffprobe", "-v", "error", "-show_entries", "format=duration",
