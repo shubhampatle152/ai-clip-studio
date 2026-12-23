@@ -1,0 +1,288 @@
+import os
+import re
+import time
+import math
+import tempfile
+import subprocess
+from pathlib import Path
+
+import numpy as np
+from faster_whisper import WhisperModel
+from supabase import create_client
+
+SUPABASE_URL = os.environ["SUPABASE_URL"].rstrip("/")
+SUPABASE_SERVICE_ROLE_KEY = os.environ["SUPABASE_SERVICE_ROLE_KEY"]
+SOURCE_BUCKET = os.getenv("SOURCE_VIDEO_BUCKET", "source-videos")
+OUTPUT_BUCKET = os.getenv("OUTPUT_VIDEO_BUCKET", "generated-clips")
+POLL_SECONDS = int(os.getenv("WORKER_POLL_SECONDS", "8"))
+WHISPER_MODEL = os.getenv("WHISPER_MODEL", "base")
+WHISPER_DEVICE = os.getenv("WHISPER_DEVICE", "cpu")
+WHISPER_COMPUTE = os.getenv("WHISPER_COMPUTE_TYPE", "int8")
+MAX_SOURCE_BYTES = int(os.getenv("MAX_SOURCE_BYTES", str(500 * 1024 * 1024)))
+
+supabase = create_client(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY)
+model = None
+
+def log(message):
+    print(f"[clip-worker] {message}", flush=True)
+
+def run(command):
+    result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    if result.returncode:
+        raise RuntimeError((result.stderr or result.stdout or "Command failed")[-3000:])
+    return result.stdout.strip()
+
+def update_job(job_id, **values):
+    supabase.table("jobs").update(values).eq("id", job_id).execute()
+
+def claim_job():
+    pending = (supabase.table("jobs").select("*")
+               .eq("status", "queued").order("created_at").limit(1).execute().data)
+    if not pending:
+        return None
+    candidate = pending[0]
+    claimed = (supabase.table("jobs").update({
+        "status": "downloading",
+        "progress": 2,
+        "current_stage": "Worker claimed the job",
+        "worker_id": os.getenv("RAILWAY_REPLICA_ID", "clip-worker"),
+        "locked_at": "now()",
+        "heartbeat_at": "now()"
+    }).eq("id", candidate["id"]).eq("status", "queued").execute().data)
+    return claimed[0] if claimed else None
+
+def download_source(job, target):
+    source = job.get("source_url") or ""
+    if not source.startswith("storage://"):
+        raise RuntimeError(
+            "This worker currently processes uploaded source videos. "
+            "For platform links, upload the video file or provide an authorized direct video file URL."
+        )
+    object_path = source[len("storage://"):]
+    if not object_path or object_path.startswith("/") or ".." in Path(object_path).parts:
+        raise RuntimeError("The stored source-video path is invalid.")
+    data = supabase.storage.from_(SOURCE_BUCKET).download(object_path)
+    if len(data) > MAX_SOURCE_BYTES:
+        raise RuntimeError("The source video exceeds the worker size limit.")
+    target.write_bytes(data)
+    if not target.exists() or target.stat().st_size == 0:
+        raise RuntimeError("The source video could not be downloaded from private storage.")
+
+def media_duration(path):
+    raw = run(["ffprobe", "-v", "error", "-show_entries", "format=duration",
+               "-of", "default=noprint_wrappers=1:nokey=1", str(path)])
+    return float(raw)
+
+def extract_audio(video, wav):
+    run(["ffmpeg", "-y", "-i", str(video), "-vn", "-ac", "1", "-ar", "16000",
+         "-c:a", "pcm_s16le", str(wav)])
+
+def transcribe(wav):
+    global model
+    if model is None:
+        log(f"Loading Whisper model: {WHISPER_MODEL}")
+        model = WhisperModel(WHISPER_MODEL, device=WHISPER_DEVICE, compute_type=WHISPER_COMPUTE)
+    segments, info = model.transcribe(str(wav), word_timestamps=True, vad_filter=True)
+    result = []
+    for segment in segments:
+        text = (segment.text or "").strip()
+        if text:
+            result.append({
+                "start": float(segment.start),
+                "end": float(segment.end),
+                "text": text,
+                "words": [w.word for w in (segment.words or [])]
+            })
+    return result, info
+
+def audio_energy(wav):
+    import wave
+    with wave.open(str(wav), "rb") as f:
+        rate = f.getframerate()
+        frames = f.readframes(f.getnframes())
+    samples = np.frombuffer(frames, dtype=np.int16).astype(np.float32) / 32768.0
+    hop = rate * 2
+    values = []
+    for i in range(0, len(samples), hop):
+        chunk = samples[i:i + hop]
+        values.append(float(np.sqrt(np.mean(chunk * chunk))) if len(chunk) else 0.0)
+    return values
+
+HYPE = {
+    "wow", "what", "no", "bro", "crazy", "insane", "amazing", "unbelievable",
+    "wait", "really", "seriously", "never", "impossible", "lets go", "let's go",
+    "oh my god", "omg", "funny", "hilarious", "laugh", "lmao", "haha", "help",
+    "clutch", "win", "won", "fail", "failed", "screaming", "surprise", "shocked"
+}
+
+def clean_title(text, number):
+    text = re.sub(r"\s+", " ", text).strip(" .,!?:;-")
+    if not text:
+        return f"Highlight {number}"
+    words = text.split()
+    title = " ".join(words[:9])
+    return title[:90] or f"Highlight {number}"
+
+def choose_windows(segments, energy, duration):
+    # Five non-overlapping windows, each 15-30 seconds depending on source length.
+    clip_len = min(30.0, duration / 5.0)
+    if clip_len < 15:
+        raise RuntimeError("The video must be at least 75 seconds long to create five Shorts.")
+    step = 2.0
+    candidates = []
+    last_start = max(0.0, duration - clip_len)
+    starts = np.arange(0.0, last_start + 0.01, step)
+    for start in starts:
+        end = min(duration, float(start) + clip_len)
+        words = []
+        text_parts = []
+        for s in segments:
+            if s["end"] > start and s["start"] < end:
+                text_parts.append(s["text"])
+                words.extend(re.findall(r"[a-z']+", s["text"].lower()))
+        text = " ".join(text_parts)
+        if not words:
+            transcript_score = 0.0
+        else:
+            hype_hits = sum(1 for w in words if w in HYPE)
+            density = len(words) / max(1.0, clip_len)
+            transcript_score = min(1.0, (hype_hits * 0.12) + (density / 7.0))
+        first = max(0, int(start // 2))
+        last = min(len(energy), int(math.ceil(end / 2)))
+        local = energy[first:last]
+        energy_score = min(1.0, float(np.mean(local)) * 5.0) if local else 0.0
+        peak_score = min(1.0, float(np.max(local)) * 3.0) if local else 0.0
+        # Heuristic highlight ranking: spoken excitement + audio energy.
+        score = 100.0 * (0.55 * transcript_score + 0.30 * energy_score + 0.15 * peak_score)
+        candidates.append({"start": float(start), "end": float(end), "score": score, "text": text})
+    candidates.sort(key=lambda x: x["score"], reverse=True)
+    chosen = []
+    for candidate in candidates:
+        if all(candidate["end"] <= item["start"] or candidate["start"] >= item["end"] for item in chosen):
+            chosen.append(candidate)
+        if len(chosen) == 5:
+            break
+    if len(chosen) < 5:
+        raise RuntimeError("Could not find five distinct highlight moments in this video.")
+    return sorted(chosen, key=lambda x: x["start"])
+
+def ass_time(seconds):
+    cs = max(0, int(round(seconds * 100)))
+    h, rem = divmod(cs, 360000)
+    m, rem = divmod(rem, 6000)
+    s, c = divmod(rem, 100)
+    return f"{h}:{m:02d}:{s:02d}.{c:02d}"
+
+def ass_escape(value):
+    return value.replace("\\", r"\\").replace("{", r"\{").replace("}", r"\}")
+
+def make_ass(segments, start, end, path):
+    lines = [
+        "[Script Info]", "ScriptType: v4.00+", "PlayResX: 1080", "PlayResY: 1920",
+        "WrapStyle: 2", "ScaledBorderAndShadow: yes", "",
+        "[V4+ Styles]",
+        "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding",
+        "Style: Default,Arial,58,&H00FFFFFF,&H000000FF,&H00101010,&H80000000,-1,0,0,0,100,100,0,0,1,4,1,2,70,70,170,1",
+        "", "[Events]",
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text"
+    ]
+    for segment in segments:
+        a = max(start, segment["start"])
+        b = min(end, segment["end"])
+        if b <= a:
+            continue
+        caption = ass_escape(segment["text"].strip())
+        if caption:
+            lines.append(f"Dialogue: 0,{ass_time(a-start)},{ass_time(b-start)},Default,,0,0,0,,{caption}")
+    path.write_text("\n".join(lines), encoding="utf-8")
+
+def process_job(job):
+    job_id = job["id"]
+    user_id = job["user_id"]
+    with tempfile.TemporaryDirectory(prefix="clip-job-") as temp:
+        root = Path(temp)
+        source = root / "source-video"
+        wav = root / "audio.wav"
+        download_source(job, source)
+        duration = media_duration(source)
+        if duration < 75:
+            raise RuntimeError("Video is too short. At least 75 seconds are required for five Shorts.")
+        update_job(job_id, progress=15, current_stage="Extracting audio for AI analysis", heartbeat_at="now()")
+        extract_audio(source, wav)
+        update_job(job_id, status="analyzing", progress=25, current_stage="Transcribing and scoring moments", heartbeat_at="now()")
+        segments, info = transcribe(wav)
+        energy = audio_energy(wav)
+        moments = choose_windows(segments, energy, duration)
+        update_job(job_id, progress=45, current_stage="Selected the five strongest moments", heartbeat_at="now()")
+        created = []
+        for index, moment in enumerate(moments, start=1):
+            start, end = moment["start"], moment["end"]
+            clip_duration = end - start
+            ass = root / f"captions-{index}.ass"
+            make_ass(segments, start, end, ass)
+            output = root / f"short-{index}.mp4"
+            thumb = root / f"thumb-{index}.jpg"
+            update_job(job_id, status="cropping", progress=45 + index * 7, current_stage=f"Rendering Short {index} of 5", heartbeat_at="now()")
+            # Center crop to 9:16, burn timed Whisper captions, and encode browser-friendly MP4.
+            run([
+                "ffmpeg", "-y", "-ss", str(start), "-i", str(source), "-t", str(clip_duration),
+                "-vf", f"scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,subtitles={ass}:fontsdir=/usr/share/fonts/truetype/dejavu",
+                "-map", "0:v:0", "-map", "0:a?", "-c:v", "libx264", "-preset", "veryfast",
+                "-crf", "23", "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart",
+                str(output)
+            ])
+            run(["ffmpeg", "-y", "-ss", str(min(1.0, clip_duration / 3)), "-i", str(output),
+                 "-frames:v", "1", "-q:v", "3", str(thumb)])
+            update_job(job_id, status="uploading", progress=80 + index * 3, current_stage=f"Saving Short {index} of 5", heartbeat_at="now()")
+            video_path = f"{user_id}/{job_id}/short-{index}.mp4"
+            thumb_path = f"{user_id}/{job_id}/short-{index}.jpg"
+            supabase.storage.from_(OUTPUT_BUCKET).upload(video_path, output.read_bytes(),
+                file_options={"content-type": "video/mp4", "upsert": "true"})
+            supabase.storage.from_("clip-thumbnails").upload(thumb_path, thumb.read_bytes(),
+                file_options={"content-type": "image/jpeg", "upsert": "true"})
+            caption_text = " ".join(s["text"] for s in segments if s["end"] > start and s["start"] < end)
+            supabase.table("clips").insert({
+                "job_id": job_id,
+                "user_id": user_id,
+                "title": clean_title(caption_text, index),
+                "description": "AI-selected highlight",
+                "start_seconds": round(start, 2),
+                "end_seconds": round(end, 2),
+                "duration_seconds": round(clip_duration, 2),
+                "viral_score": round(moment["score"], 2),
+                "caption_text": caption_text,
+                "caption_style": {"preset": "bold-white-bottom", "burned_in": True},
+                "video_path": video_path,
+                "thumbnail_path": thumb_path,
+                "status": "ready"
+            }).execute()
+            created.append(video_path)
+        if len(created) != 5:
+            raise RuntimeError("The worker did not create exactly five Shorts.")
+        update_job(job_id, status="completed", progress=100, current_stage="Five Shorts are ready", error_message=None, heartbeat_at="now()")
+        log(f"Completed job {job_id}: created 5 Shorts")
+
+def main():
+    log("Worker starting. Waiting for queued video jobs.")
+    while True:
+        try:
+            job = claim_job()
+            if not job:
+                time.sleep(POLL_SECONDS)
+                continue
+            log(f"Claimed job {job['id']}")
+            try:
+                process_job(job)
+            except Exception as exc:
+                log(f"Job {job['id']} failed: {exc}")
+                try:
+                    update_job(job["id"], status="failed", error_message=str(exc)[:1500],
+                               current_stage="Processing failed", heartbeat_at="now()")
+                except Exception as update_exc:
+                    log(f"Could not mark job failed: {update_exc}")
+        except Exception as exc:
+            log(f"Polling error: {exc}")
+            time.sleep(POLL_SECONDS)
+
+if __name__ == "__main__":
+    main()
