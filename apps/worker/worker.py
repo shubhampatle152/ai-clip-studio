@@ -132,7 +132,7 @@ def choose_windows(segments, energy, duration):
     clip_len = min(30.0, duration / 5.0)
     if clip_len < 15:
         raise RuntimeError("The video must be at least 75 seconds long to create five Shorts.")
-    step = 2.0
+    step = clip_len / 15.0
     candidates = []
     last_start = max(0.0, duration - clip_len)
     starts = np.arange(0.0, last_start + 0.01, step)
