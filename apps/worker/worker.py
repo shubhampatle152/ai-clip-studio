@@ -213,11 +213,11 @@ def process_job(job):
             raise RuntimeError("Video is too short. At least 75 seconds are required for five Shorts.")
         update_job(job_id, progress=15, current_stage="Extracting audio for AI analysis", heartbeat_at=utc_now())
         extract_audio(source, wav)
-        update_job(job_id, status="analyzing", progress=25, current_stage="Transcribing and scoring moments", heartbeat_at="now()")
+        update_job(job_id, status="analyzing", progress=25, current_stage="Transcribing and scoring moments", heartbeat_at=utc_now())
         segments, info = transcribe(wav)
         energy = audio_energy(wav)
         moments = choose_windows(segments, energy, duration)
-        update_job(job_id, progress=45, current_stage="Selected the five strongest moments", heartbeat_at="now()")
+        update_job(job_id, progress=45, current_stage="Selected the five strongest moments", heartbeat_at=utc_now())
         created = []
         for index, moment in enumerate(moments, start=1):
             start, end = moment["start"], moment["end"]
@@ -226,7 +226,7 @@ def process_job(job):
             make_ass(segments, start, end, ass)
             output = root / f"short-{index}.mp4"
             thumb = root / f"thumb-{index}.jpg"
-            update_job(job_id, status="cropping", progress=45 + index * 7, current_stage=f"Rendering Short {index} of 5", heartbeat_at="now()")
+            update_job(job_id, status="cropping", progress=45 + index * 7, current_stage=f"Rendering Short {index} of 5", heartbeat_at=utc_now())
             # Center crop to 9:16, burn timed Whisper captions, and encode browser-friendly MP4.
             run([
                 "ffmpeg", "-y", "-ss", str(start), "-i", str(source), "-t", str(clip_duration),
@@ -237,7 +237,7 @@ def process_job(job):
             ])
             run(["ffmpeg", "-y", "-ss", str(min(1.0, clip_duration / 3)), "-i", str(output),
                  "-frames:v", "1", "-q:v", "3", str(thumb)])
-            update_job(job_id, status="uploading", progress=80 + index * 3, current_stage=f"Saving Short {index} of 5", heartbeat_at="now()")
+            update_job(job_id, status="uploading", progress=80 + index * 3, current_stage=f"Saving Short {index} of 5", heartbeat_at=utc_now())
             video_path = f"{user_id}/{job_id}/short-{index}.mp4"
             thumb_path = f"{user_id}/{job_id}/short-{index}.jpg"
             supabase.storage.from_(OUTPUT_BUCKET).upload(video_path, output.read_bytes(),
@@ -263,7 +263,7 @@ def process_job(job):
             created.append(video_path)
         if len(created) != 5:
             raise RuntimeError("The worker did not create exactly five Shorts.")
-        update_job(job_id, status="completed", progress=100, current_stage="Five Shorts are ready", error_message=None, heartbeat_at="now()")
+        update_job(job_id, status="completed", progress=100, current_stage="Five Shorts are ready", error_message=None, heartbeat_at=utc_now())
         log(f"Completed job {job_id}: created 5 Shorts")
 
 def main():
@@ -281,7 +281,7 @@ def main():
                 log(f"Job {job['id']} failed: {exc}")
                 try:
                     update_job(job["id"], status="failed", error_message=str(exc)[:1500],
-                               current_stage="Processing failed", heartbeat_at="now()")
+                               current_stage="Processing failed", heartbeat_at=utc_now())
                 except Exception as update_exc:
                     log(f"Could not mark job failed: {update_exc}")
         except Exception as exc:
