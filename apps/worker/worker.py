@@ -2,6 +2,7 @@ import os
 import re
 import time
 import math
+from datetime import datetime, timezone
 import tempfile
 import subprocess
 from pathlib import Path
@@ -22,6 +23,9 @@ MAX_SOURCE_BYTES = int(os.getenv("MAX_SOURCE_BYTES", str(500 * 1024 * 1024)))
 
 supabase = create_client(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY)
 model = None
+
+def utc_now():
+    return datetime.now(timezone.utc).isoformat()
 
 def log(message):
     print(f"[clip-worker] {message}", flush=True)
@@ -46,8 +50,8 @@ def claim_job():
         "progress": 2,
         "current_stage": "Worker claimed the job",
         "worker_id": os.getenv("RAILWAY_REPLICA_ID", "clip-worker"),
-        "locked_at": "now()",
-        "heartbeat_at": "now()"
+        "locked_at": utc_now(),
+        "heartbeat_at": utc_now()
     }).eq("id", candidate["id"]).eq("status", "queued").execute().data)
     return claimed[0] if claimed else None
 
@@ -207,7 +211,7 @@ def process_job(job):
         duration = media_duration(source)
         if duration < 75:
             raise RuntimeError("Video is too short. At least 75 seconds are required for five Shorts.")
-        update_job(job_id, progress=15, current_stage="Extracting audio for AI analysis", heartbeat_at="now()")
+        update_job(job_id, progress=15, current_stage="Extracting audio for AI analysis", heartbeat_at=utc_now())
         extract_audio(source, wav)
         update_job(job_id, status="analyzing", progress=25, current_stage="Transcribing and scoring moments", heartbeat_at="now()")
         segments, info = transcribe(wav)
