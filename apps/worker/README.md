@@ -20,7 +20,8 @@ Create a Railway service from this GitHub repository and set the service root di
 ## Current processing support
 
 - Private Supabase Storage uploads using `storage://...` job source paths.
+- Authorized public HTTPS direct video-file URLs (video/* or application/octet-stream), streamed to temporary worker disk with size, redirect, and private-network protections.
 - Five non-overlapping highlights, scored using Whisper transcript signals and audio energy.
 - 9:16 center crop, burned-in captions, MP4 exports, and thumbnails.
 
-YouTube/Twitch page URLs are not downloaded by this worker. Process only videos you own or are authorized to use; upload a permitted source file. Direct platform-link ingestion needs a platform-approved source or user-authorized integration.
+YouTube/Twitch watch-page URLs are not media-file URLs and are deliberately rejected. The YouTube Data API does not provide a watch-page video download endpoint. To process a YouTube source, connect a platform-approved export/source or provide a direct media URL that you own or are authorized to use. Do not bypass platform restrictions or download protections.
