@@ -4,7 +4,7 @@ import { createClient } from "@/lib/supabase/server";
 import CreateProjectForm from "./create-project-form";
 
 const steps = [
-  { icon: Link2, title: "Add a video", detail: "Paste a video URL or upload your own file." },
+  { icon: Link2, title: "Add a video", detail: "Paste a link to a video you own or are allowed to process." },
   { icon: WandSparkles, title: "Find the best moments", detail: "AI will identify engaging moments and rank them." },
   { icon: Captions, title: "Create vertical clips", detail: "Generate 9:16 clips with readable captions." },
 ];
