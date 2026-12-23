@@ -33,13 +33,14 @@ export default async function DashboardPage() {
     : { data: [] as any[] };
 
   const readyClips = await Promise.all((clips ?? []).map(async (clip) => {
-    const [{ data: video }, { data: thumbnail }] = await Promise.all([
+    const [{ data: video }, { data: download }, { data: thumbnail }] = await Promise.all([
       supabase.storage.from("generated-clips").createSignedUrl(clip.video_path, 60 * 60),
+      supabase.storage.from("generated-clips").createSignedUrl(clip.video_path, 60 * 60, { download: `ai-clip-${clip.id}.mp4` }),
       clip.thumbnail_path
         ? supabase.storage.from("clip-thumbnails").createSignedUrl(clip.thumbnail_path, 60 * 60)
         : Promise.resolve({ data: null }),
     ]);
-    return { ...clip, videoUrl: video?.signedUrl ?? null, thumbnailUrl: thumbnail?.signedUrl ?? null };
+    return { ...clip, videoUrl: video?.signedUrl ?? null, downloadUrl: download?.signedUrl ?? null, thumbnailUrl: thumbnail?.signedUrl ?? null };
   }));
 
   const clipsByJob = new Map<string, typeof readyClips>();
@@ -98,7 +99,7 @@ export default async function DashboardPage() {
                     <p className="text-sm font-semibold">{index + 1}. {clip.title || `Short ${index + 1}`}</p>
                     <p className="mt-1 text-xs text-slate-500">{Math.round(clip.duration_seconds ?? 0)} sec · Score {Math.round(clip.viral_score ?? 0)}</p>
                     {clip.caption_text ? <p className="mt-2 line-clamp-2 text-xs leading-5 text-slate-400">{clip.caption_text}</p> : null}
-                    {clip.videoUrl ? <a href={clip.videoUrl} download={`ai-clip-${index + 1}.mp4`} className="mt-3 inline-flex w-full items-center justify-center gap-2 rounded-lg bg-violet-500 px-3 py-2.5 text-xs font-semibold text-white hover:bg-violet-400"><Download size={14}/> Download MP4</a> : <p className="mt-3 text-xs text-rose-300">Download link unavailable</p>}
+                    {clip.downloadUrl ? <a href={clip.downloadUrl} className="mt-3 inline-flex w-full items-center justify-center gap-2 rounded-lg bg-violet-500 px-3 py-2.5 text-xs font-semibold text-white hover:bg-violet-400"><Download size={14}/> Download MP4</a> : <p className="mt-3 text-xs text-rose-300">Download link unavailable</p>}
                   </div>
                 </article>)}
               </div> : job.status !== "failed" ? <div className="mt-5 flex items-center gap-2 text-xs text-slate-500"><LoaderCircle size={14} className="animate-spin"/> Your Shorts will appear here after processing.</div> : null}
