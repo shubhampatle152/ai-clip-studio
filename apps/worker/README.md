@@ -15,7 +15,7 @@ This is a separate, long-running Docker worker. It polls Supabase for queued job
 
 ## Deploy on Railway
 
-Create a Railway service from this GitHub repository and set the service root directory to the repository root. The included `apps/worker/railway.json` selects the Dockerfile. Add the environment variables above in Railway. Do not expose the service-role secret to the browser.
+Create a Railway service from this GitHub repository and set the service root directory to the repository root. The repository-root `railway.json` selects `apps/worker/Dockerfile`. Add the environment variables above in Railway. Do not expose the service-role secret to the browser.
 
 ## Current processing support
 
