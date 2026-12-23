@@ -53,6 +53,19 @@ export default function CreateProjectForm() {
       }
     }
 
+    if (!file && parsed) {
+      const platform = platformFromUrl(parsed.toString());
+      if (platform !== "other") {
+        setSuccess(false);
+        setMessage(
+          platform === "youtube" || platform === "twitch"
+            ? "YouTube/Twitch watch-page links cannot be processed directly yet. Use an authorized direct HTTPS video-file URL (MP4/WebM/MOV) or upload a video you own."
+            : "Google Drive share-page links are not direct video files yet. Use an authorized direct HTTPS video-file URL or upload the video."
+        );
+        return;
+      }
+    }
+
     if (file && !ALLOWED_TYPES.includes(file.type)) {
       setSuccess(false);
       setMessage("Please choose an MP4, WebM or MOV video file.");
@@ -178,7 +191,7 @@ export default function CreateProjectForm() {
         </div>
       </div>
       <div className="flex items-center gap-3 text-[10px] uppercase tracking-widest text-slate-600"><span className="h-px flex-1 bg-white/10"/><span>or use a link</span><span className="h-px flex-1 bg-white/10"/></div>
-      <div><label htmlFor="source-url" className="mb-2 block text-xs font-medium text-slate-400">Video URL</label><div className="flex items-center gap-2 rounded-xl border border-white/10 bg-black/20 px-3 focus-within:border-violet-400"><Link2 size={17} className="shrink-0 text-slate-500"/><input id="source-url" type="url" value={sourceUrl} onChange={(e)=>{setSourceUrl(e.target.value);if(e.target.value.trim()){setFile(null);if(fileInput.current)fileInput.current.value="";}}} placeholder="https://..." className="min-w-0 flex-1 bg-transparent py-3 text-sm text-white outline-none placeholder:text-slate-600"/></div><p className="mt-2 text-[11px] leading-5 text-slate-600">Only use videos you own or have permission to process. Link processing will be enabled with the worker.</p></div>
+      <div><label htmlFor="source-url" className="mb-2 block text-xs font-medium text-slate-400">Video URL</label><div className="flex items-center gap-2 rounded-xl border border-white/10 bg-black/20 px-3 focus-within:border-violet-400"><Link2 size={17} className="shrink-0 text-slate-500"/><input id="source-url" type="url" value={sourceUrl} onChange={(e)=>{setSourceUrl(e.target.value);if(e.target.value.trim()){setFile(null);if(fileInput.current)fileInput.current.value="";}}} placeholder="https://..." className="min-w-0 flex-1 bg-transparent py-3 text-sm text-white outline-none placeholder:text-slate-600"/></div><p className="mt-2 text-[11px] leading-5 text-slate-600">Use only videos you own or have permission to process. Paste a direct HTTPS video-file URL (MP4/WebM/MOV), not a YouTube/Twitch/Drive watch or share page.</p></div>
       <button disabled={loading} className="flex w-full items-center justify-center gap-2 rounded-xl bg-violet-500 px-5 py-3 text-sm font-semibold text-white transition hover:bg-violet-400 disabled:cursor-not-allowed disabled:opacity-60">{loading ? <LoaderCircle size={17} className="animate-spin"/> : <UploadCloud size={17}/>} {loading ? (file ? "Uploading video..." : "Saving project...") : "Upload video & create project"}</button>
       {message && <p role="status" aria-live="polite" className={`rounded-xl border p-3 text-xs leading-5 ${success ? "border-emerald-400/20 bg-emerald-400/5 text-emerald-200" : "border-rose-400/20 bg-rose-400/5 text-rose-200"}`}>{message}</p>}
     </form>
