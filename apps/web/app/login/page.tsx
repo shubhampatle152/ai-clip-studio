@@ -12,17 +12,36 @@ export default function LoginPage() {
 
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    const normalizedEmail = email.trim().toLowerCase();
+    if (!normalizedEmail) {
+      setMessage("Please enter your email address.");
+      return;
+    }
+
     setLoading(true);
     setMessage("");
-    const supabase = createClient();
-    const { error } = await supabase.auth.signInWithOtp({
-      email,
-      options: {
-        emailRedirectTo: `${window.location.origin}/auth/confirm`,
-      },
-    });
-    setLoading(false);
-    setMessage(error ? error.message : "Magic link sent. Check your email and open the link on this device.");
+    try {
+      const supabase = createClient();
+      const { error } = await supabase.auth.signInWithOtp({
+        email: normalizedEmail,
+        options: {
+          emailRedirectTo: `${window.location.origin}/auth/confirm`,
+        },
+      });
+
+      if (error) {
+        const rateLimited = /rate limit|too many requests/i.test(error.message);
+        setMessage(rateLimited
+          ? "Supabase has temporarily limited sign-in emails. Please wait for the limit to reset before requesting one more link."
+          : error.message);
+      } else {
+        setMessage("Magic link sent. Open the newest email on this device. The link can only be used once.");
+      }
+    } catch {
+      setMessage("Couldn't contact the sign-in service. Check your internet connection and try again.");
+    } finally {
+      setLoading(false);
+    }
   }
 
   return (
@@ -42,7 +61,7 @@ export default function LoginPage() {
             {loading ? <LoaderCircle className="animate-spin" size={17}/> : <Mail size={17}/>} Send magic link
           </button>
         </form>
-        {message && <p role="status" className="mt-5 rounded-xl border border-white/10 bg-white/5 p-3 text-xs leading-5 text-slate-300">{message}</p>}
+        {message && <p role="status" aria-live="polite" className="mt-5 rounded-xl border border-white/10 bg-white/5 p-3 text-xs leading-5 text-slate-300">{message}</p>}
         <Link href="/" className="mt-7 inline-block text-xs text-slate-500 hover:text-white">← Back to home</Link>
       </div>
     </main>
