@@ -12,12 +12,13 @@ export default function ConfirmPage() {
     let active = true;
     let completed = false;
     let failureTimer: number | undefined;
+    let timeout: number | undefined;
     const supabase = createClient();
 
     const finishSignIn = () => {
       if (!active || completed) return;
       completed = true;
-      window.clearTimeout(timeout);
+      if (timeout !== undefined) window.clearTimeout(timeout);
       if (failureTimer) window.clearTimeout(failureTimer);
       setMessage("Sign-in successful. Opening your workspace...");
       router.replace("/");
@@ -32,7 +33,7 @@ export default function ConfirmPage() {
       }
     );
 
-    const timeout = window.setTimeout(() => {
+    timeout = window.setTimeout(() => {
       if (!active || completed) return;
       setMessage("We couldn't verify this link. It may have expired or already been used. Please request one fresh sign-in link.");
       failureTimer = window.setTimeout(() => {
@@ -49,7 +50,7 @@ export default function ConfirmPage() {
 
     return () => {
       active = false;
-      window.clearTimeout(timeout);
+      if (timeout !== undefined) window.clearTimeout(timeout);
       if (failureTimer) window.clearTimeout(failureTimer);
       subscription.unsubscribe();
     };
