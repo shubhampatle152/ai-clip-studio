@@ -389,9 +389,17 @@ def make_ass(segments, start, end, path):
 
 
 def heartbeat_loop(job_id):
+    # Use a dedicated Supabase client: the worker's main thread performs long
+    # Whisper/FFmpeg operations and must not share a synchronous HTTP client
+    # with the heartbeat thread.
+    heartbeat_client = create_client(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY)
     while not heartbeat_stop.wait(HEARTBEAT_SECONDS):
         try:
-            update_job(job_id, heartbeat_at=utc_now())
+            heartbeat_client.table("jobs").update({
+                "heartbeat_at": utc_now()
+            }).eq("id", job_id).in_("status", [
+                "downloading", "analyzing", "cropping", "captioning", "uploading"
+            ]).execute()
         except Exception as exc:
             log(f"Heartbeat update failed for {job_id}: {exc}")
 
