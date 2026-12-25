@@ -280,12 +280,25 @@ def download_platform_section(url, start, end, target, max_bytes):
         if stale.is_file():
             stale.unlink(missing_ok=True)
     section = f"*{max(0.0, float(start)):.3f}-{float(end):.3f}"
-    source = _platform_media_file(
-        url, output_template, "bestvideo*+bestaudio/best",
-        extra_args=("--download-sections", section, "--force-keyframes-at-cuts",
-                    "--merge-output-format", "mp4"),
-        timeout=1800,
-    )
+    try:
+        source = _platform_media_file(
+            url, output_template, "bestvideo*+bestaudio/best",
+            extra_args=("--download-sections", section, "--force-keyframes-at-cuts",
+                        "--merge-output-format", "mp4"),
+            timeout=1800,
+        )
+    except RuntimeError as extraction_error:
+        if platform_for_url(url) != "twitch":
+            raise
+        try:
+            from twitch_official import download_vod_clip
+            source = download_vod_clip(url, start, end, target.parent, max_bytes)
+            print("[clip-worker] Twitch official VOD clip fallback succeeded.", flush=True)
+        except Exception as official_error:
+            raise RuntimeError(
+                f"Standard Twitch section retrieval failed: {extraction_error}. "
+                f"Official Twitch fallback unavailable: {official_error}"
+            ) from official_error
     if source.stat().st_size > max_bytes:
         source.unlink(missing_ok=True)
         raise RuntimeError("A selected video section exceeds the worker size limit.")
