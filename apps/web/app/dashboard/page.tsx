@@ -34,7 +34,7 @@ export default async function DashboardPage() {
         .order("created_at", { ascending: true })
     : { data: [] as any[] };
 
-  const { data: feedbackRows } = jobIds.length
+  const { data: feedbackRows } = (clips ?? []).length
     ? await supabase.from("clip_feedback").select("clip_id,rating").eq("user_id", user.id).in("clip_id", (clips ?? []).map((clip) => clip.id))
     : { data: [] as any[] };
   const feedbackByClip = new Map((feedbackRows ?? []).map((row) => [row.clip_id, row.rating]));
