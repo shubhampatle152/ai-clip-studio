@@ -58,24 +58,36 @@ def _validate_public_https_url(url):
     return host
 
 
+def _yt_dlp_command(url, output_template, cookie_args, client_args=()):
+    return [
+        "yt-dlp", "--ignore-config", "--no-warnings", "--no-progress",
+        "--no-playlist", "--match-filter", "!is_live", *cookie_args,
+        "--no-cache-dir", "--force-ipv4", "--socket-timeout", "30",
+        "--retries", "2", "--fragment-retries", "2",
+        *client_args,
+        "--format", "best", "--print", "after_move:filepath",
+        "--output", output_template, url,
+    ]
+
+
 def download_platform_vod(url, target, max_bytes):
     """Fetch a public VOD server-side into temporary worker storage.
 
-Users never download or upload the source manually. A temporary seekable copy
-is currently needed because ffmpeg cuts multiple non-contiguous highlight ranges.
-"""
-    if not platform_for_url(url):
+    Uses yt-dlp's normal extractor first, then rotates supported YouTube player
+    clients when YouTube returns its bot-verification challenge. This is a
+    compatibility retry, not an authentication or access-control bypass.
+    """
+    platform = platform_for_url(url)
+    if not platform:
         raise RuntimeError("Only YouTube, Twitch and Kick public video links are supported.")
     output_template = str(target.parent / "platform-source.%(ext)s")
     cookie_path = None
     cookie_args = ["--no-cookies"]
-    # Optional authenticated YouTube session, supplied by the operator as a
-    # Railway secret. Never accept cookies from a URL or expose them to clients/logs.
     cookie_secret = os.getenv("YOUTUBE_COOKIES_BASE64", "").strip()
-    if platform_for_url(url) == "youtube" and cookie_secret:
+    if platform == "youtube" and cookie_secret:
         try:
             cookie_bytes = base64.b64decode(cookie_secret, validate=True)
-            if not cookie_bytes or b"\t" not in cookie_bytes or b"\n" not in cookie_bytes:
+            if not cookie_bytes or b"\\t" not in cookie_bytes or b"\\n" not in cookie_bytes:
                 raise ValueError("not a Netscape-format cookie file")
             handle = tempfile.NamedTemporaryFile(prefix="yt-cookies-", suffix=".txt", delete=False)
             cookie_path = handle.name
@@ -90,50 +102,49 @@ is currently needed because ffmpeg cuts multiple non-contiguous highlight ranges
                 Path(cookie_path).unlink(missing_ok=True)
             raise RuntimeError("YOUTUBE_COOKIES_BASE64 is invalid. Supply a base64-encoded Netscape cookies.txt export.") from exc
 
-    command = [
-        "yt-dlp", "--ignore-config", "--no-warnings", "--no-progress",
-        "--no-playlist", "--match-filter", "!is_live", *cookie_args, "--no-cache-dir",
-        "--socket-timeout", "30", "--retries", "2", "--fragment-retries", "2",
-        # Use the best format actually exposed by this specific video.
-        "--format", "best", "--print", "after_move:filepath",
-        "--output", output_template, url,
-    ]
+    attempts = [("default", ())]
+    if platform == "youtube":
+        attempts.extend([
+            ("tv + Safari", ("--extractor-args", "youtube:player_client=tv,web_safari")),
+            ("iOS + mobile web", ("--extractor-args", "youtube:player_client=ios,mweb")),
+            ("Android VR + embedded web", ("--extractor-args", "youtube:player_client=android_vr,web_embedded")),
+        ])
+
+    result = None
     try:
-        result = subprocess.run(
-            command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            text=True, timeout=1200,
-        )
-        # Retry a challenged YouTube request with documented alternate clients.
-        if (
-            result.returncode
-            and platform_for_url(url) == "youtube"
-            and "confirm you" in ((result.stderr or "") + (result.stdout or "")).lower()
-        ):
-            fallback_command = [
-                "yt-dlp", "--ignore-config", "--no-warnings", "--no-progress",
-                "--no-playlist", "--match-filter", "!is_live", *cookie_args,
-                "--no-cache-dir", "--force-ipv4", "--socket-timeout", "30",
-                "--retries", "2", "--fragment-retries", "2",
-                "--extractor-args", "youtube:player_client=tv,web_safari",
-                "--format", "best", "--print", "after_move:filepath",
-                "--output", output_template, url,
-            ]
+        for index, (label, client_args) in enumerate(attempts):
+            # Remove partial outputs from a failed attempt before trying another
+            # player client so an incomplete file cannot be mistaken for success.
+            for stale in target.parent.glob("platform-source.*"):
+                if stale.is_file():
+                    stale.unlink(missing_ok=True)
+            command = _yt_dlp_command(url, output_template, cookie_args, client_args)
+            log_prefix = f"yt-dlp attempt {index + 1}/{len(attempts)} ({label})"
+            print(f"[clip-worker] {log_prefix}", flush=True)
             result = subprocess.run(
-                fallback_command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                 text=True, timeout=1200,
             )
+            if result.returncode == 0:
+                break
+            detail = ((result.stderr or "") + "\\n" + (result.stdout or "")).lower()
+            # Only rotate player clients for the known YouTube verification
+            # challenge. Other failures should be surfaced without masking them.
+            if platform != "youtube" or "confirm you" not in detail:
+                break
     except subprocess.TimeoutExpired as exc:
         raise RuntimeError("The platform video download timed out (20-minute limit).") from exc
     finally:
         if cookie_path:
             Path(cookie_path).unlink(missing_ok=True)
-    if result.returncode:
-        detail = (result.stderr or result.stdout or "yt-dlp could not read this video").strip()
+
+    if result is None or result.returncode:
+        detail = (result.stderr or result.stdout or "yt-dlp could not read this video").strip() if result else "yt-dlp did not start"
         detail = detail[-1800:]
         raise RuntimeError(
             "Could not download this public VOD. YouTube or the platform may be blocking "
             "server-side access, or the video may be private, age/login restricted, unavailable, "
-            "or an active live stream. "
+            "or an active live stream. Tried the supported YouTube player-client fallbacks. "
             + detail
         )
     candidates = [
