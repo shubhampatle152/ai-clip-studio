@@ -203,7 +203,20 @@ def choose_windows(segments, energy, duration):
         if len(chosen) == 5:
             break
     if len(chosen) < 5:
-        raise RuntimeError("Could not find five distinct highlight moments in this video.")
+        # Guaranteed fallback: evenly spaced, non-overlapping windows.
+        # Short clips may have sparse speech, but should still produce five usable segments.
+        log("Scoring found fewer than five separated moments; using evenly spaced fallback windows.")
+        chosen = []
+        fallback_starts = np.linspace(0.0, last_start, 5)
+        for start in fallback_starts:
+            end = min(duration, float(start) + clip_len)
+            text_parts = [seg["text"] for seg in segments if seg["end"] > start and seg["start"] < end]
+            chosen.append({
+                "start": float(start),
+                "end": float(end),
+                "score": 0.0,
+                "text": " ".join(text_parts)
+            })
     return sorted(chosen, key=lambda x: x["start"])
 
 def ass_time(seconds):
