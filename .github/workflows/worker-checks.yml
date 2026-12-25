@@ -24,7 +24,7 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install numpy==2.2.3 opencv-python-headless==4.12.0.88 requests==2.32.3
       - name: Compile worker modules
-        run: python -m py_compile apps/worker/worker.py apps/worker/ingestion.py apps/worker/visual_analysis.py
+        run: python -m py_compile apps/worker/worker.py apps/worker/ingestion.py apps/worker/visual_analysis.py apps/worker/twitch_official.py
       - name: Run visual analysis tests
         working-directory: apps/worker
         run: python -m unittest discover -s tests -v
