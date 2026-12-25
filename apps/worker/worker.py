@@ -124,7 +124,7 @@ def load_whisper_model():
 
 def transcribe(wav, job_id, duration):
     active_model = load_whisper_model()
-    log("Starting transcription with fast CPU settings (beam_size=1, no word timestamps).")
+    log("Starting transcription with fast CPU settings and word-level timestamps.")
     segments_iter, info = active_model.transcribe(str(wav), beam_size=WHISPER_BEAM_SIZE, best_of=1, word_timestamps=True, vad_filter=True, condition_on_previous_text=False)
     result = []
     last_update = time.monotonic()
