@@ -225,7 +225,7 @@ def choose_windows(segments, energy, duration, shout=None, visual=None):
         overlapping = [seg for seg in segments if seg["end"] > start and seg["start"] < end]
         transcript_text = " ".join(seg["text"] for seg in overlapping).lower()
         words = re.findall(r"[a-z']+", transcript_text)
-        hindi_words = re.findall(r"[\\w']+", transcript_text, flags=re.UNICODE)
+        hindi_words = re.findall(r"[\w']+", transcript_text, flags=re.UNICODE)
         hype_hits = sum(1 for word in words if word in HYPE)
         hype_hits += sum(1 for word in hindi_words if word in HYPE_HINDI)
         phrase_hits = sum(
