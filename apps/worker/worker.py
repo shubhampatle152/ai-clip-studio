@@ -292,9 +292,12 @@ def choose_windows(segments, energy, duration, shout=None, visual=None, learned_
 
         features = {"speech": speech_signal, "energy": energy_signal, "peak": peak_signal,
                     "dynamic": dynamic_signal, "voice": voice_signal, "visual": visual_signal}
-        weights = learned_weights if learned_weights is not None else np.asarray(
+        weights = learned_weights.copy() if learned_weights is not None else np.asarray(
             [0.28, 0.14, 0.12, 0.08, 0.14, 0.24] if visual_motion.size
             else [0.36, 0.20, 0.18, 0.10, 0.16, 0.0], dtype=np.float64)
+        if not visual_motion.size:
+            weights[5] = 0.0
+            weights /= max(1e-9, float(np.sum(weights)))
         score = 100.0 * sum(float(weights[i]) * list(features.values())[i] for i in range(6))
         candidates.append({"start": float(start), "end": float(end), "score": round(score, 2),
                            "text": " ".join(seg["text"] for seg in overlapping), "features": features})
