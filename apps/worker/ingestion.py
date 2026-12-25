@@ -161,6 +161,119 @@ def download_platform_vod(url, target, max_bytes):
     source.replace(target)
 
 
+
+def _platform_client_attempts(platform):
+    attempts = [("default", ())]
+    if platform == "youtube":
+        attempts.extend([
+            ("tv + Safari", ("--extractor-args", "youtube:player_client=tv,web_safari")),
+            ("iOS + mobile web", ("--extractor-args", "youtube:player_client=ios,mweb")),
+            ("Android VR + embedded web", ("--extractor-args", "youtube:player_client=android_vr,web_embedded")),
+        ])
+    return attempts
+
+
+def _run_platform_attempts(url, platform, build_command, timeout=1200):
+    last_result = None
+    attempts = _platform_client_attempts(platform)
+    for index, (label, client_args) in enumerate(attempts):
+        command = build_command(client_args)
+        print(f"[clip-worker] platform extraction {index + 1}/{len(attempts)} ({label})", flush=True)
+        try:
+            last_result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                         text=True, timeout=timeout)
+        except subprocess.TimeoutExpired as exc:
+            raise RuntimeError("The platform extraction timed out.") from exc
+        if last_result.returncode == 0:
+            return last_result
+        detail = ((last_result.stderr or "") + "\\n" + (last_result.stdout or "")).lower()
+        if platform != "youtube" or "confirm you" not in detail:
+            break
+    detail = (last_result.stderr or last_result.stdout or "Platform extractor failed").strip() if last_result else "Platform extractor did not start"
+    raise RuntimeError("Could not access this public VOD from the worker. The platform may be blocking server-side access, or the VOD may be unavailable/login-restricted. " + detail[-1600:])
+
+
+def platform_video_duration(url):
+    """Read VOD duration without downloading its video stream."""
+    platform = platform_for_url(url)
+    if not platform:
+        raise RuntimeError("Unsupported platform URL.")
+    result = _run_platform_attempts(
+        url, platform,
+        lambda client_args: ["yt-dlp", "--ignore-config", "--no-warnings", "--no-progress",
+            "--no-playlist", "--skip-download", "--print", "%(duration)s",
+            "--no-cache-dir", "--force-ipv4", "--socket-timeout", "30",
+            "--retries", "2", *client_args, url],
+        timeout=180,
+    )
+    values = [line.strip() for line in (result.stdout or "").splitlines() if line.strip()]
+    try:
+        duration = float(values[-1])
+    except (ValueError, IndexError) as exc:
+        raise RuntimeError("The platform did not provide a usable VOD duration.") from exc
+    if not (duration > 0):
+        raise RuntimeError("The platform returned an invalid VOD duration.")
+    return duration
+
+
+def _platform_media_file(url, output_template, format_selector, extra_args=(), timeout=1200):
+    platform = platform_for_url(url)
+    if not platform:
+        raise RuntimeError("Unsupported platform URL.")
+    def command(client_args):
+        return ["yt-dlp", "--ignore-config", "--no-warnings", "--no-progress",
+            "--no-playlist", "--match-filter", "!is_live", "--no-cookies",
+            "--no-cache-dir", "--force-ipv4", "--socket-timeout", "30",
+            "--retries", "2", "--fragment-retries", "2",
+            "--format", format_selector, *extra_args, *client_args,
+            "--print", "after_move:filepath", "--output", output_template, url]
+    result = _run_platform_attempts(url, platform, command, timeout=timeout)
+    reported = [Path(line.strip()) for line in (result.stdout or "").splitlines() if line.strip()]
+    candidates = [p for p in reported if p.is_file() and p.stat().st_size > 0]
+    if not candidates:
+        candidates = [p for p in Path(output_template).parent.glob("platform-media.*")
+                      if p.is_file() and p.stat().st_size > 0]
+    if not candidates:
+        raise RuntimeError("The platform extractor finished without producing a media file.")
+    return max(candidates, key=lambda p: p.stat().st_size)
+
+
+def download_platform_audio(url, target, max_bytes):
+    """Download only the VOD audio stream for transcript/highlight analysis."""
+    output_template = str(target.parent / "platform-media.%(ext)s")
+    for stale in target.parent.glob("platform-media.*"):
+        if stale.is_file():
+            stale.unlink(missing_ok=True)
+    source = _platform_media_file(url, output_template, "bestaudio")
+    if source.stat().st_size > max_bytes:
+        source.unlink(missing_ok=True)
+        raise RuntimeError("The VOD audio stream exceeds the worker size limit.")
+    source.replace(target)
+    return target
+
+
+def download_platform_section(url, start, end, target, max_bytes):
+    """Fetch only a selected VOD time range, not the full video."""
+    if end <= start or start < 0:
+        raise RuntimeError("Invalid highlight time range.")
+    output_template = str(target.parent / f"{target.stem}.%(ext)s")
+    for stale in target.parent.glob(f"{target.stem}.*"):
+        if stale.is_file():
+            stale.unlink(missing_ok=True)
+    section = f"*{max(0.0, float(start)):.3f}-{float(end):.3f}"
+    source = _platform_media_file(
+        url, output_template, "bestvideo*+bestaudio/best",
+        extra_args=("--download-sections", section, "--force-keyframes-at-cuts",
+                    "--merge-output-format", "mp4"),
+        timeout=1800,
+    )
+    if source.stat().st_size > max_bytes:
+        source.unlink(missing_ok=True)
+        raise RuntimeError("A selected video section exceeds the worker size limit.")
+    source.replace(target)
+    return target
+
+
 def download_authorized_direct_url(url, target, max_bytes):
     """Stream an authorized public video file to disk with redirect/SSRF guards."""
     current = url
