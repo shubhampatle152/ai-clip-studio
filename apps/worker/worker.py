@@ -12,7 +12,7 @@ from pathlib import Path
 import numpy as np
 from faster_whisper import WhisperModel
 from supabase import create_client
-from ingestion import download_authorized_direct_url, download_platform_vod, platform_for_url
+from ingestion import (download_authorized_direct_url, download_platform_vod, platform_for_url, platform_video_duration, download_platform_audio, download_platform_section)
 from visual_analysis import analyze_video
 
 SUPABASE_URL = os.environ["SUPABASE_URL"].rstrip("/")
@@ -419,98 +419,160 @@ def job_timeout_handler(signum, frame):
 def process_job(job):
     job_id = job["id"]
     user_id = job["user_id"]
+    source_url = (job.get("source_url") or "").strip()
+    platform = platform_for_url(source_url)
     ensure_not_cancelled(job_id)
     start_heartbeat(job_id)
     previous_handler = signal.signal(signal.SIGALRM, job_timeout_handler)
     signal.alarm(JOB_TIMEOUT_SECONDS)
-    with tempfile.TemporaryDirectory(prefix="clip-job-") as temp:
-        root = Path(temp)
-        source = root / "source-video"
-        wav = root / "audio.wav"
-        download_source(job, source)
-        duration = media_duration(source)
-        if duration < 25:
-            raise RuntimeError("Video is shorter than 25 seconds; there is not enough footage for a Short.")
-        update_job(job_id, progress=15, current_stage="Extracting audio for AI analysis", heartbeat_at=utc_now())
-        extract_audio(source, wav)
-        update_job(job_id, status="analyzing", progress=25, current_stage="Transcribing and scoring moments", heartbeat_at=utc_now())
-        segments, info = transcribe(wav, job_id, duration)
-        energy = audio_energy(wav)
-        shout = audio_shout(wav)
-        update_job(job_id, progress=44, current_stage="Analyzing gameplay motion and scene changes", heartbeat_at=utc_now())
-        visual = analyze_video(source, duration)
-        log(f"Visual analysis complete; smart crop center={visual.get('crop_center', 0.5):.2f}")
-        moments = choose_windows(segments, energy, duration, shout, visual, learned_feature_weights())
-        if not moments:
-            raise RuntimeError("No clear high-energy or interesting moment was detected. No filler clips were created.")
-        ensure_not_cancelled(job_id)
-        update_job(job_id, progress=45, current_stage=f"Selected {len(moments)} strong highlight(s)", heartbeat_at=utc_now())
-        created = []
-        for index, moment in enumerate(moments, start=1):
+    try:
+        with tempfile.TemporaryDirectory(prefix="clip-job-") as temp:
+            root = Path(temp)
+            source = root / "source-video.mp4"
+            wav = root / "audio.wav"
+            if platform:
+                update_job(job_id, status="downloading", progress=5,
+                           current_stage="Reading VOD duration and fetching audio only",
+                           heartbeat_at=utc_now())
+                duration = platform_video_duration(source_url)
+                if duration < 25:
+                    raise RuntimeError("Video is shorter than 25 seconds; there is not enough footage for a Short.")
+                audio_source = root / "source-audio"
+                download_platform_audio(source_url, audio_source, MAX_SOURCE_BYTES)
+                update_job(job_id, progress=15, current_stage="Extracting audio for AI analysis",
+                           heartbeat_at=utc_now())
+                extract_audio(audio_source, wav)
+                visual = {"motion": [], "cuts": [], "step": 4.0, "crop_center": 0.5}
+                log("Fast Mode: audio-only source retrieved; full VOD video was not downloaded.")
+            else:
+                download_source(job, source)
+                duration = media_duration(source)
+                if duration < 25:
+                    raise RuntimeError("Video is shorter than 25 seconds; there is not enough footage for a Short.")
+                update_job(job_id, progress=15, current_stage="Extracting audio for AI analysis", heartbeat_at=utc_now())
+                extract_audio(source, wav)
+                visual = None
+
+            update_job(job_id, status="analyzing", progress=25,
+                       current_stage="Transcribing and scoring moments", heartbeat_at=utc_now())
+            segments, info = transcribe(wav, job_id, duration)
+            energy = audio_energy(wav)
+            shout = audio_shout(wav)
+
+            if not platform:
+                update_job(job_id, progress=44, current_stage="Analyzing gameplay motion and scene changes",
+                           heartbeat_at=utc_now())
+                visual = analyze_video(source, duration)
+                log(f"Visual analysis complete; smart crop center={visual.get('crop_center', 0.5):.2f}")
+            else:
+                log("Fast Mode: scoring audio, speech and transcript signals before any video-section download.")
+
+            moments = choose_windows(segments, energy, duration, shout, visual, learned_feature_weights())
+            if not moments:
+                raise RuntimeError("No clear high-energy or interesting moment was detected. No filler clips were created.")
             ensure_not_cancelled(job_id)
-            start, end = moment["start"], moment["end"]
-            clip_duration = end - start
-            ass = root / f"captions-{index}.ass"
-            make_ass(segments, start, end, ass)
-            output = root / f"short-{index}.mp4"
-            base_output = root / f"base-short-{index}.mp4"
-            thumb = root / f"thumb-{index}.jpg"
-            update_job(job_id, status="cropping", progress=45 + index * 7, current_stage=f"Rendering Short {index} of 5", heartbeat_at=utc_now())
-            # Follow a stable facecam when detected; otherwise follow the main motion region.
-            probe = run(["ffprobe", "-v", "error", "-select_streams", "v:0",
-                         "-show_entries", "stream=width,height", "-of", "csv=s=x:p=0", str(source)])
-            try:
-                source_width, source_height = [int(value) for value in probe.splitlines()[0].split("x")]
-                scaled_width = max(1080, int(1920 * source_width / max(1, source_height)))
-                crop_x = int(max(0, min(scaled_width - 1080, visual.get("crop_center", 0.5) * scaled_width - 540)))
-            except Exception:
-                crop_x = "(iw-1080)/2"
-            crop_filter = f"scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920:{crop_x}:(ih-1920)/2"
-            # Keep a clean master so captions can be changed and rendered again.
-            run(["ffmpeg", "-y", "-ss", str(start), "-i", str(source), "-t", str(clip_duration),
-                 "-vf", crop_filter, "-map", "0:v:0", "-map", "0:a?", "-c:v", "libx264", "-preset", "veryfast",
-                 "-crf", "23", "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", str(base_output)])
-            run(["ffmpeg", "-y", "-i", str(base_output),
-                 "-vf", f"subtitles={ass}:fontsdir=/usr/share/fonts/truetype/dejavu",
-                 "-map", "0:v:0", "-map", "0:a?", "-c:v", "libx264", "-preset", "veryfast",
-                 "-crf", "23", "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", str(output)])
-            run(["ffmpeg", "-y", "-ss", str(min(1.0, clip_duration / 3)), "-i", str(output),
-                 "-frames:v", "1", "-q:v", "3", str(thumb)])
-            ensure_not_cancelled(job_id)
-            update_job(job_id, status="uploading", progress=80 + int(index / len(moments) * 15), current_stage=f"Saving highlight {index} of {len(moments)}", heartbeat_at=utc_now())
-            video_path = f"{user_id}/{job_id}/short-{index}.mp4"
-            thumb_path = f"{user_id}/{job_id}/short-{index}.jpg"
-            base_video_path = f"{user_id}/{job_id}/base-short-{index}.mp4"
-            supabase.storage.from_(OUTPUT_BUCKET).upload(base_video_path, base_output.read_bytes(),
-                file_options={"content-type": "video/mp4", "upsert": "true"})
-            supabase.storage.from_(OUTPUT_BUCKET).upload(video_path, output.read_bytes(),
-                file_options={"content-type": "video/mp4", "upsert": "true"})
-            supabase.storage.from_("clip-thumbnails").upload(thumb_path, thumb.read_bytes(),
-                file_options={"content-type": "image/jpeg", "upsert": "true"})
-            caption_text = " ".join(s["text"] for s in segments if s["end"] > start and s["start"] < end)
-            supabase.table("clips").insert({
-                "job_id": job_id,
-                "user_id": user_id,
-                "title": clean_title(caption_text, index),
-                "description": "AI-selected highlight",
-                "start_seconds": round(start, 2),
-                "end_seconds": round(end, 2),
-                "duration_seconds": round(clip_duration, 2),
-                "viral_score": round(moment["score"], 2),
-                "feature_vector": moment.get("features", {}),
-                "caption_text": caption_text,
-                "caption_style": {"preset": "bold-white-bottom", "burned_in": True},
-                "video_path": video_path,
-                "base_video_path": base_video_path,
-                "thumbnail_path": thumb_path,
-                "status": "ready"
-            }).execute()
-            created.append(video_path)
-        update_job(job_id, status="completed", progress=100, current_stage=f"{len(created)} highlight(s) ready", error_message=None, heartbeat_at=utc_now())
-        log(f"Completed job {job_id}: created {len(created)} highlight(s)")
-    signal.alarm(0)
-    signal.signal(signal.SIGALRM, previous_handler)
-    stop_heartbeat()
+            update_job(job_id, progress=45, current_stage=f"Selected {len(moments)} strong highlight(s)",
+                       heartbeat_at=utc_now())
+            created = []
+
+            for index, moment in enumerate(moments, start=1):
+                ensure_not_cancelled(job_id)
+                start_seconds, end_seconds = moment["start"], moment["end"]
+                clip_duration = end_seconds - start_seconds
+                render_source = source
+                seek_seconds = start_seconds
+                if platform:
+                    update_job(job_id, status="downloading",
+                               progress=45 + int((index - 1) / len(moments) * 10),
+                               current_stage=f"Fetching selected video section {index} of {len(moments)}",
+                               heartbeat_at=utc_now())
+                    render_source = root / f"selected-section-{index}.mp4"
+                    download_platform_section(source_url, start_seconds, end_seconds,
+                                              render_source, MAX_SOURCE_BYTES)
+                    seek_seconds = 0.0
+                    actual_duration = media_duration(render_source)
+                    if actual_duration < 25:
+                        raise RuntimeError(f"Selected section {index} is shorter than 25 seconds after platform trimming.")
+                    clip_duration = min(clip_duration, actual_duration)
+
+                ass = root / f"captions-{index}.ass"
+                make_ass(segments, start_seconds, end_seconds, ass)
+                output = root / f"short-{index}.mp4"
+                base_output = root / f"base-short-{index}.mp4"
+                thumb = root / f"thumb-{index}.jpg"
+                update_job(job_id, status="cropping",
+                           progress=55 + int((index - 1) / len(moments) * 25),
+                           current_stage=f"Rendering Short {index} of {len(moments)}",
+                           heartbeat_at=utc_now())
+
+                probe = run(["ffprobe", "-v", "error", "-select_streams", "v:0",
+                             "-show_entries", "stream=width,height", "-of", "csv=s=x:p=0",
+                             str(render_source)])
+                try:
+                    source_width, source_height = [int(value) for value in probe.splitlines()[0].split("x")]
+                    scaled_width = max(1080, int(1920 * source_width / max(1, source_height)))
+                    crop_center = float((visual or {}).get("crop_center", 0.5))
+                    crop_x = int(max(0, min(scaled_width - 1080, crop_center * scaled_width - 540)))
+                except Exception:
+                    crop_x = "(iw-1080)/2"
+                crop_filter = f"scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920:{crop_x}:(ih-1920)/2"
+
+                run(["ffmpeg", "-y", "-ss", str(seek_seconds), "-i", str(render_source),
+                     "-t", str(clip_duration), "-vf", crop_filter,
+                     "-map", "0:v:0", "-map", "0:a?", "-c:v", "libx264", "-preset", "veryfast",
+                     "-crf", "23", "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart",
+                     str(base_output)])
+                run(["ffmpeg", "-y", "-i", str(base_output),
+                     "-vf", f"subtitles={ass}:fontsdir=/usr/share/fonts/truetype/dejavu",
+                     "-map", "0:v:0", "-map", "0:a?", "-c:v", "libx264", "-preset", "veryfast",
+                     "-crf", "23", "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart",
+                     str(output)])
+                run(["ffmpeg", "-y", "-ss", str(min(1.0, clip_duration / 3)), "-i", str(output),
+                     "-frames:v", "1", "-q:v", "3", str(thumb)])
+                ensure_not_cancelled(job_id)
+                update_job(job_id, status="uploading",
+                           progress=80 + int(index / len(moments) * 15),
+                           current_stage=f"Saving highlight {index} of {len(moments)}",
+                           heartbeat_at=utc_now())
+
+                video_path = f"{user_id}/{job_id}/short-{index}.mp4"
+                thumb_path = f"{user_id}/{job_id}/short-{index}.jpg"
+                base_video_path = f"{user_id}/{job_id}/base-short-{index}.mp4"
+                supabase.storage.from_(OUTPUT_BUCKET).upload(base_video_path, base_output.read_bytes(),
+                    file_options={"content-type": "video/mp4", "upsert": "true"})
+                supabase.storage.from_(OUTPUT_BUCKET).upload(video_path, output.read_bytes(),
+                    file_options={"content-type": "video/mp4", "upsert": "true"})
+                supabase.storage.from_("clip-thumbnails").upload(thumb_path, thumb.read_bytes(),
+                    file_options={"content-type": "image/jpeg", "upsert": "true"})
+                caption_text = " ".join(s["text"] for s in segments
+                                         if s["end"] > start_seconds and s["start"] < end_seconds)
+                supabase.table("clips").insert({
+                    "job_id": job_id,
+                    "user_id": user_id,
+                    "title": clean_title(caption_text, index),
+                    "description": "AI-selected highlight",
+                    "start_seconds": round(start_seconds, 2),
+                    "end_seconds": round(end_seconds, 2),
+                    "duration_seconds": round(clip_duration, 2),
+                    "viral_score": round(moment["score"], 2),
+                    "feature_vector": moment.get("features", {}),
+                    "caption_text": caption_text,
+                    "caption_style": {"preset": "bold-white-bottom", "burned_in": True},
+                    "video_path": video_path,
+                    "base_video_path": base_video_path,
+                    "thumbnail_path": thumb_path,
+                    "status": "ready"
+                }).execute()
+                created.append(video_path)
+
+            update_job(job_id, status="completed", progress=100,
+                       current_stage=f"{len(created)} highlight(s) ready",
+                       error_message=None, heartbeat_at=utc_now())
+            log(f"Completed job {job_id}: created {len(created)} highlight(s) using {'audio-first selected-section mode' if platform else 'uploaded/direct-file mode'}.")
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, previous_handler)
+        stop_heartbeat()
 
 def make_custom_ass(caption_text, duration, style, path):
     presets = {"bold-white-bottom": ("Arial", 58, "&H00FFFFFF", 4), "yellow-pop": ("Arial", 60, "&H0000D7FF", 5), "clean-white": ("Arial", 48, "&H00FFFFFF", 2)}
