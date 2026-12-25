@@ -246,8 +246,11 @@ def choose_windows(segments, energy, duration, shout=None, visual=None):
         shout_peak = min(1.0, float(np.max(local_shout)) * 55.0) if local_shout.size else 0.0
         voice_signal = min(1.0, 0.7 * shout_signal + 0.3 * shout_peak)
 
-        visual_motion = np.asarray((visual or {}).get("motion", [])[lo:hi], dtype=np.float32)
-        visual_cuts = np.asarray((visual or {}).get("cuts", [])[lo:hi], dtype=np.float32)
+        visual_step = float((visual or {}).get("step", 2.0))
+        visual_lo = max(0, int(start // visual_step))
+        visual_hi = min(len((visual or {}).get("motion", [])), int(math.ceil(end / visual_step)))
+        visual_motion = np.asarray((visual or {}).get("motion", [])[visual_lo:visual_hi], dtype=np.float32)
+        visual_cuts = np.asarray((visual or {}).get("cuts", [])[visual_lo:visual_hi], dtype=np.float32)
         motion_signal = min(1.0, float(np.mean(visual_motion))) if visual_motion.size else 0.0
         motion_peak = min(1.0, float(np.max(visual_motion))) if visual_motion.size else 0.0
         cut_signal = min(1.0, float(np.sum(visual_cuts)) / 2.0) if visual_cuts.size else 0.0
@@ -396,7 +399,7 @@ def process_job(job):
             try:
                 source_width, source_height = [int(value) for value in probe.splitlines()[0].split("x")]
                 scaled_width = max(1080, int(1920 * source_width / max(1, source_height)))
-                crop_x = int(max(0, min(scaled_width - 1080, (scaled_width - 1080) * visual.get("crop_center", 0.5))))
+                crop_x = int(max(0, min(scaled_width - 1080, visual.get("crop_center", 0.5) * scaled_width - 540)))
             except Exception:
                 crop_x = "(iw-1080)/2"
             # Burn word-synchronised karaoke captions into a browser-friendly 9:16 MP4.
