@@ -23,7 +23,7 @@ def _normalize(values):
     return np.clip((data - low) / (high - low), 0.0, 1.0)
 
 
-def analyze_video(video_path: str | Path, duration: float, step_seconds: float = 2.0):
+def analyze_video(video_path: str | Path, duration: float, step_seconds: float = 4.0):
     """Return normalized motion/cut arrays and a safe 9:16 crop focal point.
 
     Optical flow is computed on 320px-wide grayscale frames. Face detection is
@@ -34,7 +34,7 @@ def analyze_video(video_path: str | Path, duration: float, step_seconds: float =
     except Exception as exc:
         log.warning("OpenCV unavailable; visual analysis disabled: %s", exc)
         count = max(1, int(np.ceil(duration / step_seconds)))
-        return {"motion": [0.0] * count, "cuts": [0.0] * count, "crop_center": 0.5}
+        return {"motion": [], "cuts": [], "crop_center": 0.5, "step": step_seconds}
 
     cap = cv2.VideoCapture(str(video_path))
     if not cap.isOpened():
@@ -125,4 +125,5 @@ def analyze_video(video_path: str | Path, duration: float, step_seconds: float =
         "motion": _normalize(motion).tolist(),
         "cuts": _normalize(cuts).tolist(),
         "crop_center": float(np.clip(crop_center, 0.18, 0.82)),
+        "step": step_seconds,
     }
