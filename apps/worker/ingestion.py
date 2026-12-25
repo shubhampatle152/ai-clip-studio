@@ -94,9 +94,8 @@ is currently needed because ffmpeg cuts multiple non-contiguous highlight ranges
         "yt-dlp", "--ignore-config", "--no-warnings", "--no-progress",
         "--no-playlist", "--match-filter", "!is_live", *cookie_args, "--no-cache-dir",
         "--socket-timeout", "30", "--retries", "2", "--fragment-retries", "2",
-        "--max-filesize", str(max_bytes),
         # Use the best format actually exposed by this specific video.
-        "--format", "best",
+        "--format", "best", "--print", "after_move:filepath",
         "--output", output_template, url,
     ]
     try:
@@ -122,7 +121,8 @@ is currently needed because ffmpeg cuts multiple non-contiguous highlight ranges
         if p.is_file() and p.stat().st_size > 0
     ]
     if not candidates:
-        raise RuntimeError("The platform did not provide a downloadable video file.")
+        detail = (result.stdout or result.stderr or "No output file was reported by yt-dlp").strip()
+        raise RuntimeError("The platform extractor completed without producing a media file. " + detail[-1200:])
     source = max(candidates, key=lambda p: p.stat().st_size)
     if source.stat().st_size > max_bytes:
         source.unlink(missing_ok=True)
