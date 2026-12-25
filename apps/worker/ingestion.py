@@ -165,6 +165,64 @@ def download_platform_vod(url, target, max_bytes):
 
 
 
+
+def download_platform_full_fallback(url, target, max_bytes):
+    """Fallback import path inspired by NeonClipping's yt-dlp link importer.
+
+    Used only when audio-only or selected-section retrieval fails. It downloads
+    a capped, <=720p source into worker temp storage; it never bypasses login,
+    DRM, private-video, or bot-verification controls.
+    """
+    import yt_dlp
+
+    target = Path(target)
+    workdir = target.parent / (target.stem + "-full-import")
+    workdir.mkdir(parents=True, exist_ok=True)
+    options = {
+        "noplaylist": True,
+        "format": "best[height<=720][ext=mp4]/bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/best[height<=720]",
+        "outtmpl": str(workdir / "source.%(ext)s"),
+        "merge_output_format": "mp4",
+        "socket_timeout": 20,
+        "retries": 3,
+        "fragment_retries": 3,
+        "extractor_retries": 2,
+        "max_filesize": max_bytes,
+        "continuedl": False,
+        "nopart": True,
+        "quiet": True,
+        "no_warnings": True,
+    }
+    try:
+        with yt_dlp.YoutubeDL(options) as downloader:
+            downloader.download([url])
+    except Exception as exc:
+        raise RuntimeError(
+            "The alternate full-VOD importer also failed. The platform may be "
+            "blocking server-side access or the VOD may be restricted. "
+            + str(exc)[-1200:]
+        ) from exc
+
+    candidates = [p for p in workdir.iterdir()
+                  if p.is_file() and p.suffix.lower() in {".mp4", ".mkv", ".webm"}]
+    if not candidates:
+        raise RuntimeError("The alternate VOD importer produced no playable video.")
+    downloaded = max(candidates, key=lambda p: p.stat().st_size)
+    if downloaded.stat().st_size > max_bytes:
+        raise RuntimeError("The full VOD exceeds the worker source-size limit.")
+    if downloaded.suffix.lower() == ".mp4":
+        downloaded.replace(target)
+    else:
+        result = subprocess.run(
+            ["ffmpeg", "-y", "-v", "error", "-i", str(downloaded),
+             "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+             "-c:a", "aac", "-movflags", "+faststart", str(target)],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=3600,
+        )
+        if result.returncode:
+            raise RuntimeError("Could not convert the alternate VOD import: " + (result.stderr or "")[-1000:])
+    return target
+
 def _platform_client_attempts(platform):
     attempts = [("default", ())]
     if platform == "youtube":
