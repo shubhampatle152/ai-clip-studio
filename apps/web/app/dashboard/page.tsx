@@ -1,6 +1,7 @@
 import Link from "next/link";
 import { redirect } from "next/navigation";
 import { ArrowLeft, Clapperboard, Download, Film, LoaderCircle, Video } from "lucide-react";
+import CancelJobButton from "./cancel-job-button";
 import { createClient } from "@/lib/supabase/server";
 
 export const dynamic = "force-dynamic";
@@ -64,7 +65,7 @@ export default async function DashboardPage() {
         <section className="py-9">
           <p className="text-xs font-semibold uppercase tracking-[.2em] text-violet-300">Workspace</p>
           <h1 className="mt-2 text-3xl font-semibold tracking-tight">Your video projects</h1>
-          <p className="mt-2 text-sm text-slate-400">Track processing and preview or download your five Shorts when they are ready.</p>
+          <p className="mt-2 text-sm text-slate-400">Track processing and preview or download the highlights detected in your video.</p>
         </section>
 
         {error ? <div className="rounded-xl border border-rose-400/20 bg-rose-400/5 p-4 text-sm text-rose-200">Could not load projects: {error.message}</div> : null}
@@ -84,12 +85,13 @@ export default async function DashboardPage() {
                 <div><h2 className="font-semibold">{job.title || "Video project"}</h2><p className="mt-1 text-xs text-slate-500">{new Date(job.created_at).toLocaleString()}</p></div>
                 <span className={`rounded-full border px-3 py-1.5 text-xs ${completed ? "border-emerald-400/20 bg-emerald-400/10 text-emerald-200" : job.status === "failed" ? "border-rose-400/20 bg-rose-400/10 text-rose-200" : "border-violet-400/20 bg-violet-400/10 text-violet-200"}`}>{statusLabel[job.status] ?? job.status}</span>
               </div>
+              {["queued", "downloading", "analyzing", "cropping", "captioning", "uploading"].includes(job.status) ? <div className="mt-4"><CancelJobButton jobId={job.id} /></div> : null}
               <div className="mt-4">
                 <div className="flex items-center justify-between text-xs text-slate-500"><span>{job.current_stage || statusLabel[job.status] || "Processing"}</span><span>{job.progress ?? 0}%</span></div>
                 <div className="mt-2 h-2 overflow-hidden rounded-full bg-white/10"><div className="h-full rounded-full bg-violet-400 transition-all" style={{ width: `${Math.max(0, Math.min(100, job.progress ?? 0))}%` }}/></div>
               </div>
               {job.status === "failed" && job.error_message ? <p className="mt-3 rounded-lg bg-rose-400/5 p-3 text-xs text-rose-200">{job.error_message}</p> : null}
-              {completed && jobClips.length !== 5 ? <p className="mt-3 text-xs text-amber-200">The job is marked complete, but {jobClips.length} of 5 clip records are visible. Refresh or check worker logs.</p> : null}
+              {completed ? <p className="mt-3 text-xs text-emerald-200">{jobClips.length} highlight{jobClips.length === 1 ? "" : "s"} generated based on detected moments.</p> : null}
               {jobClips.length ? <div className="mt-5 grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
                 {jobClips.map((clip, index) => <article key={clip.id} className="overflow-hidden rounded-xl border border-white/10 bg-black/20">
                   <div className="aspect-[9/16] max-h-[360px] bg-black">
@@ -102,7 +104,7 @@ export default async function DashboardPage() {
                     {clip.downloadUrl ? <a href={clip.downloadUrl} className="mt-3 inline-flex w-full items-center justify-center gap-2 rounded-lg bg-violet-500 px-3 py-2.5 text-xs font-semibold text-white hover:bg-violet-400"><Download size={14}/> Download MP4</a> : <p className="mt-3 text-xs text-rose-300">Download link unavailable</p>}
                   </div>
                 </article>)}
-              </div> : job.status !== "failed" ? <div className="mt-5 flex items-center gap-2 text-xs text-slate-500"><LoaderCircle size={14} className="animate-spin"/> Your Shorts will appear here after processing.</div> : null}
+              </div> : job.status !== "failed" ? <div className="mt-5 flex items-center gap-2 text-xs text-slate-500"><LoaderCircle size={14} className="animate-spin"/> Your selected highlights will appear here as they are processed.</div> : null}
             </section>;
           })}
         </div>}
