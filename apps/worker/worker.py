@@ -201,6 +201,10 @@ HYPE = {
     "arre", "yaar", "bhaago", "bachao", "kya", "pakad", "police", "maar diya",
     "oh shit", "no way", "what the hell", "lets gooo"
 }
+HYPE_HINDI = {
+    "अरे", "यार", "भागो", "बचाओ", "क्या", "पकड़", "पुलिस", "मार", "दिया",
+    "वाह", "नहीं", "चलो", "भाई", "मारा", "कहाँ", "बाप", "रे", "सच",
+}
 
 def clean_title(text, number):
     text = re.sub(r"\s+", " ", text).strip(" .,!?:;-")
@@ -221,10 +225,12 @@ def choose_windows(segments, energy, duration, shout=None, visual=None):
         overlapping = [seg for seg in segments if seg["end"] > start and seg["start"] < end]
         transcript_text = " ".join(seg["text"] for seg in overlapping).lower()
         words = re.findall(r"[a-z']+", transcript_text)
+        hindi_words = re.findall(r"[\\w']+", transcript_text, flags=re.UNICODE)
         hype_hits = sum(1 for word in words if word in HYPE)
+        hype_hits += sum(1 for word in hindi_words if word in HYPE_HINDI)
         phrase_hits = sum(
             len(re.findall(r"(?<!\w)" + re.escape(phrase) + r"(?!\w)", transcript_text))
-            for phrase in ("oh my god", "oh shit", "no way", "what the hell", "lets go", "let's go", "maar diya")
+            for phrase in ("oh my god", "oh shit", "no way", "what the hell", "lets go", "let's go", "maar diya", "भागो", "बचाओ", "मार दिया", "क्या हुआ", "अरे भाई", "वाह")
         )
         laugh_hits = sum(1 for word in words if word in {"haha", "hahaha", "lol", "lmao", "laugh", "laughing"})
         density = len(words) / max(1.0, end - start)
