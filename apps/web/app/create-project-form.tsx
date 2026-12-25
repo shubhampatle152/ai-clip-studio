@@ -160,8 +160,8 @@ export default function CreateProjectForm() {
       uploadedPath = null;
       setSuccess(true);
       setMessage(file
-        ? "Video uploaded and job queued. Automatic analysis will start when the processing worker is connected."
-        : "Project saved and job queued. Automatic link processing will start when the processing worker is connected.");
+        ? "Video uploaded and queued. The processing worker will analyze it automatically. Track progress in your dashboard."
+        : "Project saved and queued. The processing worker will analyze it automatically. Track progress in your dashboard.");
       setName("");
       setSourceUrl("");
       setFile(null);
