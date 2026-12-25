@@ -13,6 +13,7 @@ import numpy as np
 from faster_whisper import WhisperModel
 from supabase import create_client
 from ingestion import download_authorized_direct_url, download_platform_vod, platform_for_url
+from visual_analysis import analyze_video
 
 SUPABASE_URL = os.environ["SUPABASE_URL"].rstrip("/")
 SUPABASE_SERVICE_ROLE_KEY = os.environ["SUPABASE_SERVICE_ROLE_KEY"]
@@ -124,14 +125,19 @@ def load_whisper_model():
 def transcribe(wav, job_id, duration):
     active_model = load_whisper_model()
     log("Starting transcription with fast CPU settings (beam_size=1, no word timestamps).")
-    segments_iter, info = active_model.transcribe(str(wav), beam_size=WHISPER_BEAM_SIZE, best_of=1, word_timestamps=False, vad_filter=True, condition_on_previous_text=False)
+    segments_iter, info = active_model.transcribe(str(wav), beam_size=WHISPER_BEAM_SIZE, best_of=1, word_timestamps=True, vad_filter=True, condition_on_previous_text=False)
     result = []
     last_update = time.monotonic()
     last_progress = 25
     for segment in segments_iter:
         text = (segment.text or "").strip()
         if text:
-            result.append({"start": float(segment.start), "end": float(segment.end), "text": text, "words": []})
+            word_items = []
+            for word in (getattr(segment, "words", None) or []):
+                token = (getattr(word, "word", "") or "").strip()
+                if token:
+                    word_items.append({"start": float(word.start), "end": float(word.end), "text": token})
+            result.append({"start": float(segment.start), "end": float(segment.end), "text": text, "words": word_items})
         now = time.monotonic()
         progress = min(43, 25 + int(18 * min(1.0, float(segment.end) / max(1.0, duration))))
         if now - last_update >= 5 or progress >= last_progress + 2:
@@ -204,7 +210,7 @@ def clean_title(text, number):
     title = " ".join(words[:9])
     return title[:90] or f"Highlight {number}"
 
-def choose_windows(segments, energy, duration, shout=None):
+def choose_windows(segments, energy, duration, shout=None, visual=None):
     """Return only distinct high-signal moments (0-5), never quota-filling time slices."""
     if duration < 25:
         return []
@@ -239,10 +245,24 @@ def choose_windows(segments, energy, duration, shout=None):
         shout_signal = min(1.0, float(np.mean(local_shout)) * 35.0) if local_shout.size else 0.0
         shout_peak = min(1.0, float(np.max(local_shout)) * 55.0) if local_shout.size else 0.0
         voice_signal = min(1.0, 0.7 * shout_signal + 0.3 * shout_peak)
-        score = 100.0 * (
-            0.36 * speech_signal + 0.20 * energy_signal + 0.18 * peak_signal
-            + 0.10 * dynamic_signal + 0.16 * voice_signal
-        )
+
+        visual_motion = np.asarray((visual or {}).get("motion", [])[lo:hi], dtype=np.float32)
+        visual_cuts = np.asarray((visual or {}).get("cuts", [])[lo:hi], dtype=np.float32)
+        motion_signal = min(1.0, float(np.mean(visual_motion))) if visual_motion.size else 0.0
+        motion_peak = min(1.0, float(np.max(visual_motion))) if visual_motion.size else 0.0
+        cut_signal = min(1.0, float(np.sum(visual_cuts)) / 2.0) if visual_cuts.size else 0.0
+        visual_signal = min(1.0, 0.55 * motion_signal + 0.25 * motion_peak + 0.20 * cut_signal)
+
+        if visual_motion.size:
+            score = 100.0 * (
+                0.28 * speech_signal + 0.14 * energy_signal + 0.12 * peak_signal
+                + 0.08 * dynamic_signal + 0.14 * voice_signal + 0.24 * visual_signal
+            )
+        else:
+            score = 100.0 * (
+                0.36 * speech_signal + 0.20 * energy_signal + 0.18 * peak_signal
+                + 0.10 * dynamic_signal + 0.16 * voice_signal
+            )
         candidates.append({"start": float(start), "end": float(end), "score": round(score, 2), "text": " ".join(seg["text"] for seg in overlapping)})
     candidates.sort(key=lambda item: item["score"], reverse=True)
     if not candidates or candidates[0]["score"] < 18.0:
@@ -277,19 +297,39 @@ def make_ass(segments, start, end, path):
         "WrapStyle: 2", "ScaledBorderAndShadow: yes", "",
         "[V4+ Styles]",
         "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding",
-        "Style: Default,Arial,58,&H00FFFFFF,&H000000FF,&H00101010,&H80000000,-1,0,0,0,100,100,0,0,1,4,1,2,70,70,170,1",
+        "Style: Default,Arial,58,&H00FFFFFF,&H0000D7FF,&H00101010,&H80000000,-1,0,0,0,100,100,0,0,1,4,1,2,70,70,170,1",
         "", "[Events]",
         "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text"
     ]
+    timed_words = []
     for segment in segments:
-        a = max(start, segment["start"])
-        b = min(end, segment["end"])
-        if b <= a:
-            continue
-        caption = ass_escape(segment["text"].strip())
-        if caption:
+        for word in segment.get("words", []):
+            a = max(start, float(word["start"]))
+            b = min(end, float(word["end"]))
+            token = (word.get("text") or "").strip()
+            if token and b > a:
+                timed_words.append((a, b, token))
+    if timed_words:
+        for offset in range(0, len(timed_words), 3):
+            group = timed_words[offset:offset + 3]
+            a, b = group[0][0], group[-1][1]
+            parts = []
+            for word_start, word_end, token in group:
+                duration_cs = max(1, int(round((word_end - word_start) * 100)))
+                parts.append("{\\\\k" + str(duration_cs) + "}" + ass_escape(token))
+            caption = " ".join(parts)
             lines.append(f"Dialogue: 0,{ass_time(a-start)},{ass_time(b-start)},Default,,0,0,0,,{caption}")
-    path.write_text("\n".join(lines), encoding="utf-8")
+    else:
+        for segment in segments:
+            a = max(start, segment["start"])
+            b = min(end, segment["end"])
+            if b <= a:
+                continue
+            caption = ass_escape(segment["text"].strip())
+            if caption:
+                lines.append(f"Dialogue: 0,{ass_time(a-start)},{ass_time(b-start)},Default,,0,0,0,,{caption}")
+    path.write_text("\\n".join(lines), encoding="utf-8")
+
 
 def heartbeat_loop(job_id):
     while not heartbeat_stop.wait(HEARTBEAT_SECONDS):
@@ -332,7 +372,10 @@ def process_job(job):
         segments, info = transcribe(wav, job_id, duration)
         energy = audio_energy(wav)
         shout = audio_shout(wav)
-        moments = choose_windows(segments, energy, duration, shout)
+        update_job(job_id, progress=44, current_stage="Analyzing gameplay motion and scene changes", heartbeat_at=utc_now())
+        visual = analyze_video(source, duration)
+        log(f"Visual analysis complete; smart crop center={visual.get('crop_center', 0.5):.2f}")
+        moments = choose_windows(segments, energy, duration, shout, visual)
         if not moments:
             raise RuntimeError("No clear high-energy or interesting moment was detected. No filler clips were created.")
         ensure_not_cancelled(job_id)
@@ -347,10 +390,19 @@ def process_job(job):
             output = root / f"short-{index}.mp4"
             thumb = root / f"thumb-{index}.jpg"
             update_job(job_id, status="cropping", progress=45 + index * 7, current_stage=f"Rendering Short {index} of 5", heartbeat_at=utc_now())
-            # Center crop to 9:16, burn timed Whisper captions, and encode browser-friendly MP4.
+            # Follow a stable facecam when detected; otherwise follow the main motion region.
+            probe = run(["ffprobe", "-v", "error", "-select_streams", "v:0",
+                         "-show_entries", "stream=width,height", "-of", "csv=s=x:p=0", str(source)])
+            try:
+                source_width, source_height = [int(value) for value in probe.splitlines()[0].split("x")]
+                scaled_width = max(1080, int(1920 * source_width / max(1, source_height)))
+                crop_x = int(max(0, min(scaled_width - 1080, (scaled_width - 1080) * visual.get("crop_center", 0.5))))
+            except Exception:
+                crop_x = "(iw-1080)/2"
+            # Burn word-synchronised karaoke captions into a browser-friendly 9:16 MP4.
             run([
                 "ffmpeg", "-y", "-ss", str(start), "-i", str(source), "-t", str(clip_duration),
-                "-vf", f"scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,subtitles={ass}:fontsdir=/usr/share/fonts/truetype/dejavu",
+                "-vf", f"scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920:{crop_x}:(ih-1920)/2,subtitles={ass}:fontsdir=/usr/share/fonts/truetype/dejavu",
                 "-map", "0:v:0", "-map", "0:a?", "-c:v", "libx264", "-preset", "veryfast",
                 "-crf", "23", "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart",
                 str(output)
