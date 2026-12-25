@@ -169,12 +169,14 @@ def _platform_client_attempts(platform):
     attempts = [("default", ())]
     if platform == "youtube":
         attempts.extend([
-            ("tv + Safari", ("--extractor-args", "youtube:player_client=tv,web_safari")),
-            ("iOS + mobile web", ("--extractor-args", "youtube:player_client=ios,mweb")),
-            ("Android VR + embedded web", ("--extractor-args", "youtube:player_client=android_vr,web_embedded")),
+            ("iOS", ("--extractor-args", "youtube:player_client=ios")),
+            ("mobile web", ("--extractor-args", "youtube:player_client=mweb")),
+            ("TV", ("--extractor-args", "youtube:player_client=tv")),
+            ("Safari web", ("--extractor-args", "youtube:player_client=web_safari")),
+            ("embedded web", ("--extractor-args", "youtube:player_client=web_embedded")),
+            ("Android VR", ("--extractor-args", "youtube:player_client=android_vr")),
         ])
     return attempts
-
 
 def _run_platform_attempts(url, platform, build_command, timeout=1200):
     last_result = None
