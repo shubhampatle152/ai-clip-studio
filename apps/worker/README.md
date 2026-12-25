@@ -20,7 +20,7 @@ Optional:
 
 ## Analysis and rendering
 
-1. Download an authorized source into temporary worker storage.
+1. Download the primary authorized source into temporary worker storage. If retrieval fails and the job has `fallback_source_url`, automatically retry that alternate source in the same job and report both errors if both fail.
 2. Extract mono 16 kHz audio and transcribe with Faster-Whisper word timestamps.
 3. Score 45-second candidate windows using transcript reactions, speech density, RMS energy, peaks, audio variation and raised-voice energy.
 4. Sample low-resolution video frames for optical-flow motion and scene-change signals.
@@ -32,7 +32,7 @@ Optional:
 
 - Motion and scene-cut signals are heuristics, not semantic understanding of gameplay.
 - No general public VOD chat replay endpoint is used. Live chat spikes require authorized platform integration.
-- Public platform URLs may be blocked by platform-side bot protection. The worker does not bypass login restrictions, DRM or bot checks.
+- Public platform URLs may be blocked by platform-side bot protection. Jobs can include an optional alternate authorized HTTPS source; the worker automatically tries it if the primary source fails. This is a fallback to a user-supplied alternate, not automatic discovery of another copy of the same stream. The worker does not bypass login restrictions, DRM or bot checks.
 - CPU transcription and visual sampling can be slow on multi-hour videos.
 - Supabase Free Storage caps individual uploads at 50 MB.
 
