@@ -160,11 +160,40 @@ def audio_energy(wav):
             values.append(float(np.sqrt(np.mean(samples * samples))) if samples.size else 0.0)
     return values
 
+
+def audio_shout(wav):
+    """Estimate raised-voice energy in the 2–4 kHz band in two-second chunks."""
+    import wave
+    values = []
+    with wave.open(str(wav), "rb") as f:
+        rate = f.getframerate()
+        channels = f.getnchannels()
+        hop_frames = rate * 2
+        while True:
+            frames = f.readframes(hop_frames)
+            if not frames:
+                break
+            samples = np.frombuffer(frames, dtype=np.int16).astype(np.float32) / 32768.0
+            if channels > 1:
+                samples = samples.reshape(-1, channels).mean(axis=1)
+            if samples.size < 8:
+                values.append(0.0)
+                continue
+            spectrum = np.abs(np.fft.rfft(samples * np.hanning(samples.size))) ** 2
+            frequencies = np.fft.rfftfreq(samples.size, d=1.0 / rate)
+            total = float(np.sum(spectrum)) + 1e-9
+            band = float(np.sum(spectrum[(frequencies >= 2000) & (frequencies <= 4000)]))
+            rms = float(np.sqrt(np.mean(samples * samples)))
+            values.append(rms * band / total)
+    return values
+
 HYPE = {
     "wow", "what", "no", "bro", "crazy", "insane", "amazing", "unbelievable",
     "wait", "really", "seriously", "never", "impossible", "lets go", "let's go",
     "oh my god", "omg", "funny", "hilarious", "laugh", "lmao", "haha", "help",
-    "clutch", "win", "won", "fail", "failed", "screaming", "surprise", "shocked"
+    "clutch", "win", "won", "fail", "failed", "screaming", "surprise", "shocked",
+    "arre", "yaar", "bhaago", "bachao", "kya", "pakad", "police", "maar diya",
+    "oh shit", "no way", "what the hell", "lets gooo"
 }
 
 def clean_title(text, number):
@@ -175,7 +204,7 @@ def clean_title(text, number):
     title = " ".join(words[:9])
     return title[:90] or f"Highlight {number}"
 
-def choose_windows(segments, energy, duration):
+def choose_windows(segments, energy, duration, shout=None):
     """Return only distinct high-signal moments (0-5), never quota-filling time slices."""
     if duration < 25:
         return []
@@ -184,12 +213,20 @@ def choose_windows(segments, energy, duration):
     for start in np.arange(0.0, max(0.0, duration - window_size) + 0.01, 2.0):
         end = min(duration, start + window_size)
         overlapping = [seg for seg in segments if seg["end"] > start and seg["start"] < end]
-        words = re.findall(r"[a-z']+", " ".join(seg["text"] for seg in overlapping).lower())
+        transcript_text = " ".join(seg["text"] for seg in overlapping).lower()
+        words = re.findall(r"[a-z']+", transcript_text)
         hype_hits = sum(1 for word in words if word in HYPE)
+        phrase_hits = sum(
+            len(re.findall(r"(?<!\\w)" + re.escape(phrase) + r"(?!\\w)", transcript_text))
+            for phrase in ("oh my god", "oh shit", "no way", "what the hell", "lets go", "let's go", "maar diya")
+        )
         laugh_hits = sum(1 for word in words if word in {"haha", "hahaha", "lol", "lmao", "laugh", "laughing"})
         density = len(words) / max(1.0, end - start)
-        speech_signal = min(1.0, density / 2.2 + hype_hits * 0.16 + laugh_hits * 0.25)
-        local = np.asarray(energy[max(0, int(start // 2)):min(len(energy), int(math.ceil(end / 2)))], dtype=np.float32)
+        speech_signal = min(1.0, density / 2.2 + hype_hits * 0.12 + phrase_hits * 0.18 + laugh_hits * 0.22)
+        lo = max(0, int(start // 2))
+        hi = min(len(energy), int(math.ceil(end / 2)))
+        local = np.asarray(energy[lo:hi], dtype=np.float32)
+        local_shout = np.asarray((shout or [])[lo:hi], dtype=np.float32)
         if local.size:
             mean_energy = float(np.mean(local))
             peak = float(np.max(local))
@@ -199,7 +236,13 @@ def choose_windows(segments, energy, duration):
             dynamic_signal = min(1.0, variation * 10.0)
         else:
             energy_signal = peak_signal = dynamic_signal = 0.0
-        score = 100.0 * (0.42 * speech_signal + 0.24 * energy_signal + 0.22 * peak_signal + 0.12 * dynamic_signal)
+        shout_signal = min(1.0, float(np.mean(local_shout)) * 35.0) if local_shout.size else 0.0
+        shout_peak = min(1.0, float(np.max(local_shout)) * 55.0) if local_shout.size else 0.0
+        voice_signal = min(1.0, 0.7 * shout_signal + 0.3 * shout_peak)
+        score = 100.0 * (
+            0.36 * speech_signal + 0.20 * energy_signal + 0.18 * peak_signal
+            + 0.10 * dynamic_signal + 0.16 * voice_signal
+        )
         candidates.append({"start": float(start), "end": float(end), "score": round(score, 2), "text": " ".join(seg["text"] for seg in overlapping)})
     candidates.sort(key=lambda item: item["score"], reverse=True)
     if not candidates or candidates[0]["score"] < 18.0:
@@ -288,7 +331,8 @@ def process_job(job):
         update_job(job_id, status="analyzing", progress=25, current_stage="Transcribing and scoring moments", heartbeat_at=utc_now())
         segments, info = transcribe(wav, job_id, duration)
         energy = audio_energy(wav)
-        moments = choose_windows(segments, energy, duration)
+        shout = audio_shout(wav)
+        moments = choose_windows(segments, energy, duration, shout)
         if not moments:
             raise RuntimeError("No clear high-energy or interesting moment was detected. No filler clips were created.")
         ensure_not_cancelled(job_id)
