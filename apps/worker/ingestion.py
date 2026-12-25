@@ -202,6 +202,13 @@ def _run_platform_attempts(url, platform, build_command, timeout=1200):
         if any(marker in detail for marker in terminal_errors):
             break
     detail = (last_result.stderr or last_result.stdout or "Platform extractor failed").strip() if last_result else "Platform extractor did not start"
+    lowered = detail.lower()
+    if "drm protected" in lowered or "requested format is not available" in lowered:
+        raise RuntimeError(
+            "This VOD did not expose a usable downloadable format to the worker (it may be DRM-protected). "
+            "The app cannot decrypt or bypass DRM. Try another public VOD or use an authorized MP4 upload. "
+            + detail[-1200:]
+        )
     raise RuntimeError("Could not access this public VOD from the worker. The platform may be blocking server-side access, or the VOD may be unavailable/login-restricted. " + detail[-1600:])
 
 
