@@ -103,6 +103,25 @@ is currently needed because ffmpeg cuts multiple non-contiguous highlight ranges
             command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             text=True, timeout=1200,
         )
+        # Retry a challenged YouTube request with documented alternate clients.
+        if (
+            result.returncode
+            and platform_for_url(url) == "youtube"
+            and "confirm you" in ((result.stderr or "") + (result.stdout or "")).lower()
+        ):
+            fallback_command = [
+                "yt-dlp", "--ignore-config", "--no-warnings", "--no-progress",
+                "--no-playlist", "--match-filter", "!is_live", *cookie_args,
+                "--no-cache-dir", "--force-ipv4", "--socket-timeout", "30",
+                "--retries", "2", "--fragment-retries", "2",
+                "--extractor-args", "youtube:player_client=tv,web_safari",
+                "--format", "best", "--print", "after_move:filepath",
+                "--output", output_template, url,
+            ]
+            result = subprocess.run(
+                fallback_command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                text=True, timeout=1200,
+            )
     except subprocess.TimeoutExpired as exc:
         raise RuntimeError("The platform video download timed out (20-minute limit).") from exc
     finally:
@@ -112,8 +131,9 @@ is currently needed because ffmpeg cuts multiple non-contiguous highlight ranges
         detail = (result.stderr or result.stdout or "yt-dlp could not read this video").strip()
         detail = detail[-1800:]
         raise RuntimeError(
-            "Could not download this public VOD. It may be an active live stream, private, "
-            "age/login restricted, unavailable, or blocked by the platform. "
+            "Could not download this public VOD. YouTube or the platform may be blocking "
+            "server-side access, or the video may be private, age/login restricted, unavailable, "
+            "or an active live stream. "
             + detail
         )
     candidates = [
