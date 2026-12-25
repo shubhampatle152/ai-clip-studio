@@ -214,7 +214,35 @@ def clean_title(text, number):
     title = " ".join(words[:9])
     return title[:90] or f"Highlight {number}"
 
-def choose_windows(segments, energy, duration, shout=None, visual=None):
+def learned_feature_weights():
+    """Fit a small preference model from explicit ratings; fall back until enough feedback exists."""
+    baseline = np.asarray([0.28, 0.14, 0.12, 0.08, 0.14, 0.24], dtype=np.float64)
+    try:
+        rows = (supabase.table("clip_feedback").select("rating,feature_vector").order("updated_at", desc=True).limit(400).execute().data or [])
+        samples, labels = [], []
+        for row in rows:
+            rating = int(row.get("rating") or 3)
+            if rating == 3: continue
+            features = row.get("feature_vector") or {}
+            vector = [float(features.get(key, 0.0)) for key in ("speech", "energy", "peak", "dynamic", "voice", "visual")]
+            if len(vector) == 6 and all(math.isfinite(value) for value in vector):
+                samples.append(vector); labels.append(1.0 if rating >= 4 else 0.0)
+        if len(samples) < 8 or len(set(labels)) < 2: return baseline
+        x = np.clip(np.asarray(samples, dtype=np.float64), 0.0, 1.0); y = np.asarray(labels, dtype=np.float64)
+        weights = baseline.copy(); bias = 0.0
+        for _ in range(350):
+            logits = np.clip(x @ weights + bias, -20.0, 20.0)
+            probabilities = 1.0 / (1.0 + np.exp(-logits)); error = probabilities - y
+            weights -= 0.08 * ((x.T @ error) / len(y) + 0.015 * (weights - baseline))
+            bias -= 0.08 * float(np.mean(error))
+        weights = np.maximum(weights, 0.01); weights /= float(np.sum(weights))
+        log(f"Preference model trained from {len(samples)} rated clips.")
+        return weights
+    except Exception as exc:
+        log(f"Preference learning unavailable; using default weights: {exc}")
+        return baseline
+
+def choose_windows(segments, energy, duration, shout=None, visual=None, learned_weights=None):
     """Return only distinct high-signal moments (0-5), never quota-filling time slices."""
     if duration < 25:
         return []
@@ -262,17 +290,14 @@ def choose_windows(segments, energy, duration, shout=None, visual=None):
         cut_signal = min(1.0, float(np.sum(visual_cuts)) / 2.0) if visual_cuts.size else 0.0
         visual_signal = min(1.0, 0.55 * motion_signal + 0.25 * motion_peak + 0.20 * cut_signal)
 
-        if visual_motion.size:
-            score = 100.0 * (
-                0.28 * speech_signal + 0.14 * energy_signal + 0.12 * peak_signal
-                + 0.08 * dynamic_signal + 0.14 * voice_signal + 0.24 * visual_signal
-            )
-        else:
-            score = 100.0 * (
-                0.36 * speech_signal + 0.20 * energy_signal + 0.18 * peak_signal
-                + 0.10 * dynamic_signal + 0.16 * voice_signal
-            )
-        candidates.append({"start": float(start), "end": float(end), "score": round(score, 2), "text": " ".join(seg["text"] for seg in overlapping)})
+        features = {"speech": speech_signal, "energy": energy_signal, "peak": peak_signal,
+                    "dynamic": dynamic_signal, "voice": voice_signal, "visual": visual_signal}
+        weights = learned_weights if learned_weights is not None else np.asarray(
+            [0.28, 0.14, 0.12, 0.08, 0.14, 0.24] if visual_motion.size
+            else [0.36, 0.20, 0.18, 0.10, 0.16, 0.0], dtype=np.float64)
+        score = 100.0 * sum(float(weights[i]) * list(features.values())[i] for i in range(6))
+        candidates.append({"start": float(start), "end": float(end), "score": round(score, 2),
+                           "text": " ".join(seg["text"] for seg in overlapping), "features": features})
     candidates.sort(key=lambda item: item["score"], reverse=True)
     if not candidates or candidates[0]["score"] < 18.0:
         log("No sufficiently strong highlight detected; refusing filler clips.")
@@ -384,7 +409,7 @@ def process_job(job):
         update_job(job_id, progress=44, current_stage="Analyzing gameplay motion and scene changes", heartbeat_at=utc_now())
         visual = analyze_video(source, duration)
         log(f"Visual analysis complete; smart crop center={visual.get('crop_center', 0.5):.2f}")
-        moments = choose_windows(segments, energy, duration, shout, visual)
+        moments = choose_windows(segments, energy, duration, shout, visual, learned_feature_weights())
         if not moments:
             raise RuntimeError("No clear high-energy or interesting moment was detected. No filler clips were created.")
         ensure_not_cancelled(job_id)
@@ -436,6 +461,7 @@ def process_job(job):
                 "end_seconds": round(end, 2),
                 "duration_seconds": round(clip_duration, 2),
                 "viral_score": round(moment["score"], 2),
+                "feature_vector": moment.get("features", {}),
                 "caption_text": caption_text,
                 "caption_style": {"preset": "bold-white-bottom", "burned_in": True},
                 "video_path": video_path,
