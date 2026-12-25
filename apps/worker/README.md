@@ -1,27 +1,41 @@
 # AI Clip Studio Worker
 
-This is a separate, long-running Docker worker. It polls Supabase for queued jobs, processes uploaded videos, and saves five vertical Shorts.
+Long-running Docker worker that polls Supabase jobs, analyzes authorized video sources, renders vertical clips and stores them in Supabase Storage.
 
-## Environment variables
+## Required environment variables
 
-- `SUPABASE_URL`: Supabase project URL.
-- `SUPABASE_SERVICE_ROLE_KEY`: Supabase service-role secret. Server-side only; never add to the Next.js app or any `NEXT_PUBLIC_*` variable.
-- `SOURCE_VIDEO_BUCKET`: defaults to `source-videos`.
-- `OUTPUT_VIDEO_BUCKET`: defaults to `generated-clips`.
-- `WHISPER_MODEL`: defaults to `base` (downloads the model on first start).
-- `WHISPER_DEVICE`: defaults to `cpu`.
-- `WHISPER_COMPUTE_TYPE`: defaults to `int8`.
-- `WORKER_POLL_SECONDS`: defaults to `8`.
+- `SUPABASE_URL`
+- `SUPABASE_SERVICE_ROLE_KEY` (server-side only)
+
+Optional:
+- `SOURCE_VIDEO_BUCKET` (default: `source-videos`)
+- `OUTPUT_VIDEO_BUCKET` (default: `generated-clips`)
+- `WHISPER_MODEL` (default: `base`)
+- `WHISPER_DEVICE` (default: `cpu`)
+- `WHISPER_COMPUTE_TYPE` (default: `int8`)
+- `WORKER_POLL_SECONDS` (default: `8`)
+- `MAX_SOURCE_BYTES` (default: 2 GiB)
+- `WORKER_JOB_TIMEOUT_SECONDS` (default: 6 hours)
+- `WORKER_COMMAND_TIMEOUT_SECONDS` (default: 4 hours)
+
+## Analysis and rendering
+
+1. Download an authorized source into temporary worker storage.
+2. Extract mono 16 kHz audio and transcribe with Faster-Whisper word timestamps.
+3. Score 45-second candidate windows using transcript reactions, speech density, RMS energy, peaks, audio variation and raised-voice energy.
+4. Sample low-resolution video frames for optical-flow motion and scene-change signals.
+5. Detect a recurring face when possible; otherwise choose a stable motion focal point for vertical framing.
+6. Select up to five distinct candidates. Low-scoring or overlapping candidates are not used to pad the result.
+7. Render 1080x1920 MP4 clips with word-synchronised karaoke captions and thumbnails.
+
+## Known limits
+
+- Motion and scene-cut signals are heuristics, not semantic understanding of gameplay.
+- No general public VOD chat replay endpoint is used. Live chat spikes require authorized platform integration.
+- Public platform URLs may be blocked by platform-side bot protection. The worker does not bypass login restrictions, DRM or bot checks.
+- CPU transcription and visual sampling can be slow on multi-hour videos.
+- Supabase Free Storage caps individual uploads at 50 MB.
 
 ## Deploy on Railway
 
-Create a Railway service from this GitHub repository and set the service root directory to the repository root. The repository-root `railway.json` selects `apps/worker/Dockerfile`. Add the environment variables above in Railway. Do not expose the service-role secret to the browser.
-
-## Current processing support
-
-- Private Supabase Storage uploads using `storage://...` job source paths.
-- Authorized public HTTPS direct video-file URLs (video/* or application/octet-stream), streamed to temporary worker disk with size, redirect, and private-network protections.
-- Five non-overlapping highlights, scored using Whisper transcript signals and audio energy.
-- 9:16 center crop, burned-in captions, MP4 exports, and thumbnails.
-
-YouTube/Twitch watch-page URLs are not media-file URLs and are deliberately rejected. The YouTube Data API does not provide a watch-page video download endpoint. To process a YouTube source, connect a platform-approved export/source or provide a direct media URL that you own or are authorized to use. Do not bypass platform restrictions or download protections.
+The repository-root `railway.json` selects `apps/worker/Dockerfile`. Keep all service-role credentials in Railway secrets, never in frontend environment variables.
