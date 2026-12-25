@@ -56,8 +56,23 @@ def ensure_not_cancelled(job_id):
         raise InterruptedError("Processing cancelled by user.")
 
 def claim_job():
-    # Recover jobs abandoned by a crashed/restarted worker before any clip rendering began.
+    # Recover every active stage after a worker crash. A live worker refreshes its
+    # heartbeat every few seconds, so only abandoned leases are eligible.
     stale_before = datetime.fromtimestamp(time.time() - 180, timezone.utc).isoformat()
+    active_states = ["downloading", "analyzing", "cropping", "captioning", "uploading"]
+
+    exhausted = (supabase.table("jobs").update({
+        "status": "failed",
+        "current_stage": "Processing stopped after repeated worker crashes",
+        "error_message": "The worker repeatedly stopped before completing this job. Please create a new job.",
+        "worker_id": None,
+        "locked_at": None,
+        "heartbeat_at": utc_now()
+    }).in_("status", active_states).lt("heartbeat_at", stale_before)
+      .gte("attempts", 3).execute().data or [])
+    if exhausted:
+        log(f"Marked {len(exhausted)} abandoned job(s) failed after exhausting retries.")
+
     recovered = (supabase.table("jobs").update({
         "status": "queued",
         "progress": 2,
@@ -65,11 +80,14 @@ def claim_job():
         "worker_id": None,
         "locked_at": None,
         "heartbeat_at": utc_now()
-    }).in_("status", ["downloading", "analyzing"]).lt("heartbeat_at", stale_before).execute().data)
+    }).in_("status", active_states).lt("heartbeat_at", stale_before)
+      .lt("attempts", 3).execute().data or [])
     if recovered:
-        log(f"Requeued {len(recovered)} stale job(s) after heartbeat timeout.")
+        log(f"Requeued {len(recovered)} stale job(s) after worker heartbeat timeout.")
+
     pending = (supabase.table("jobs").select("*")
-               .eq("status", "queued").order("created_at").limit(1).execute().data)
+               .eq("status", "queued").lt("attempts", 3)
+               .order("created_at").limit(1).execute().data or [])
     if not pending:
         return None
     candidate = pending[0]
@@ -79,8 +97,10 @@ def claim_job():
         "current_stage": "Worker claimed the job",
         "worker_id": os.getenv("RAILWAY_REPLICA_ID", "clip-worker"),
         "locked_at": utc_now(),
-        "heartbeat_at": utc_now()
-    }).eq("id", candidate["id"]).eq("status", "queued").execute().data)
+        "heartbeat_at": utc_now(),
+        "attempts": int(candidate.get("attempts") or 0) + 1
+    }).eq("id", candidate["id"]).eq("status", "queued")
+      .lt("attempts", 3).execute().data or [])
     return claimed[0] if claimed else None
 
 def download_source(job, target):
