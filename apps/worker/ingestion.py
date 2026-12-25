@@ -105,9 +105,12 @@ def download_platform_vod(url, target, max_bytes):
     attempts = [("default", ())]
     if platform == "youtube":
         attempts.extend([
-            ("tv + Safari", ("--extractor-args", "youtube:player_client=tv,web_safari")),
-            ("iOS + mobile web", ("--extractor-args", "youtube:player_client=ios,mweb")),
-            ("Android VR + embedded web", ("--extractor-args", "youtube:player_client=android_vr,web_embedded")),
+            ("iOS", ("--extractor-args", "youtube:player_client=ios")),
+            ("mobile web", ("--extractor-args", "youtube:player_client=mweb")),
+            ("TV", ("--extractor-args", "youtube:player_client=tv")),
+            ("Safari web", ("--extractor-args", "youtube:player_client=web_safari")),
+            ("embedded web", ("--extractor-args", "youtube:player_client=web_embedded")),
+            ("Android VR", ("--extractor-args", "youtube:player_client=android_vr")),
         ])
 
     result = None
@@ -187,7 +190,14 @@ def _run_platform_attempts(url, platform, build_command, timeout=1200):
         if last_result.returncode == 0:
             return last_result
         detail = ((last_result.stderr or "") + "\\n" + (last_result.stdout or "")).lower()
-        if platform != "youtube" or "confirm you" not in detail:
+        # YouTube player clients can return different format sets (including
+        # DRM-only formats). Try the next supported client before declaring the
+        # VOD unavailable; this does not decrypt or bypass DRM-protected media.
+        if platform != "youtube":
+            break
+        terminal_errors = ("video unavailable", "private video", "members-only",
+                           "this live event will begin", "has been removed")
+        if any(marker in detail for marker in terminal_errors):
             break
     detail = (last_result.stderr or last_result.stdout or "Platform extractor failed").strip() if last_result else "Platform extractor did not start"
     raise RuntimeError("Could not access this public VOD from the worker. The platform may be blocking server-side access, or the VOD may be unavailable/login-restricted. " + detail[-1600:])
