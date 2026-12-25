@@ -2,6 +2,8 @@ import os
 import re
 import time
 import math
+import signal
+import threading
 from datetime import datetime, timezone
 import tempfile
 import subprocess
@@ -20,10 +22,17 @@ POLL_SECONDS = int(os.getenv("WORKER_POLL_SECONDS", "8"))
 WHISPER_MODEL = os.getenv("WHISPER_MODEL", "base")
 WHISPER_DEVICE = os.getenv("WHISPER_DEVICE", "cpu")
 WHISPER_COMPUTE = os.getenv("WHISPER_COMPUTE_TYPE", "int8")
+WHISPER_BEAM_SIZE = int(os.getenv("WHISPER_BEAM_SIZE", "1"))
+CPU_THREADS = int(os.getenv("WORKER_CPU_THREADS", str(min(4, os.cpu_count() or 2))))
+HEARTBEAT_SECONDS = int(os.getenv("WORKER_HEARTBEAT_SECONDS", "15"))
+JOB_TIMEOUT_SECONDS = int(os.getenv("WORKER_JOB_TIMEOUT_SECONDS", "900"))
+COMMAND_TIMEOUT_SECONDS = int(os.getenv("WORKER_COMMAND_TIMEOUT_SECONDS", "600"))
 MAX_SOURCE_BYTES = int(os.getenv("MAX_SOURCE_BYTES", str(500 * 1024 * 1024)))
 
 supabase = create_client(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY)
 model = None
+heartbeat_stop = threading.Event()
+heartbeat_thread = None
 
 def utc_now():
     return datetime.now(timezone.utc).isoformat()
@@ -32,7 +41,7 @@ def log(message):
     print(f"[clip-worker] {message}", flush=True)
 
 def run(command):
-    result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=COMMAND_TIMEOUT_SECONDS)
     if result.returncode:
         raise RuntimeError((result.stderr or result.stdout or "Command failed")[-3000:])
     return result.stdout.strip()
@@ -85,22 +94,33 @@ def extract_audio(video, wav):
     run(["ffmpeg", "-y", "-i", str(video), "-vn", "-ac", "1", "-ar", "16000",
          "-c:a", "pcm_s16le", str(wav)])
 
-def transcribe(wav):
+def load_whisper_model():
     global model
     if model is None:
-        log(f"Loading Whisper model: {WHISPER_MODEL}")
-        model = WhisperModel(WHISPER_MODEL, device=WHISPER_DEVICE, compute_type=WHISPER_COMPUTE)
-    segments, info = model.transcribe(str(wav), word_timestamps=True, vad_filter=True)
+        log(f"Loading Whisper model once at worker startup: {WHISPER_MODEL} ({WHISPER_DEVICE}/{WHISPER_COMPUTE}, threads={CPU_THREADS})")
+        model = WhisperModel(WHISPER_MODEL, device=WHISPER_DEVICE, compute_type=WHISPER_COMPUTE, cpu_threads=CPU_THREADS, num_workers=1)
+        log("Whisper model loaded and cached in worker memory.")
+    return model
+
+def transcribe(wav, job_id, duration):
+    active_model = load_whisper_model()
+    log("Starting transcription with fast CPU settings (beam_size=1, no word timestamps).")
+    segments_iter, info = active_model.transcribe(str(wav), beam_size=WHISPER_BEAM_SIZE, best_of=1, word_timestamps=False, vad_filter=True, condition_on_previous_text=False)
     result = []
-    for segment in segments:
+    last_update = time.monotonic()
+    last_progress = 25
+    for segment in segments_iter:
         text = (segment.text or "").strip()
         if text:
-            result.append({
-                "start": float(segment.start),
-                "end": float(segment.end),
-                "text": text,
-                "words": [w.word for w in (segment.words or [])]
-            })
+            result.append({"start": float(segment.start), "end": float(segment.end), "text": text, "words": []})
+        now = time.monotonic()
+        progress = min(43, 25 + int(18 * min(1.0, float(segment.end) / max(1.0, duration))))
+        if now - last_update >= 5 or progress >= last_progress + 2:
+            update_job(job_id, progress=max(25, progress), current_stage=f"Transcribing audio ({min(100, int(100 * segment.end / max(1.0, duration)))}%)", heartbeat_at=utc_now())
+            last_update = now
+            last_progress = progress
+    update_job(job_id, progress=43, current_stage="Transcription complete; scoring highlights", heartbeat_at=utc_now())
+    log(f"Transcription complete: {len(result)} speech segments.")
     return result, info
 
 def audio_energy(wav):
@@ -204,9 +224,32 @@ def make_ass(segments, start, end, path):
             lines.append(f"Dialogue: 0,{ass_time(a-start)},{ass_time(b-start)},Default,,0,0,0,,{caption}")
     path.write_text("\n".join(lines), encoding="utf-8")
 
+def heartbeat_loop(job_id):
+    while not heartbeat_stop.wait(HEARTBEAT_SECONDS):
+        try:
+            update_job(job_id, heartbeat_at=utc_now())
+        except Exception as exc:
+            log(f"Heartbeat update failed for {job_id}: {exc}")
+
+def start_heartbeat(job_id):
+    global heartbeat_thread
+    heartbeat_stop.clear()
+    heartbeat_thread = threading.Thread(target=heartbeat_loop, args=(job_id,), daemon=True)
+    heartbeat_thread.start()
+
+def stop_heartbeat():
+    heartbeat_stop.set()
+    if heartbeat_thread and heartbeat_thread.is_alive():
+        heartbeat_thread.join(timeout=2)
+
+def job_timeout_handler(signum, frame):
+    raise TimeoutError(f"Processing exceeded {JOB_TIMEOUT_SECONDS} seconds and was stopped.")
 def process_job(job):
     job_id = job["id"]
     user_id = job["user_id"]
+    start_heartbeat(job_id)
+    previous_handler = signal.signal(signal.SIGALRM, job_timeout_handler)
+    signal.alarm(JOB_TIMEOUT_SECONDS)
     with tempfile.TemporaryDirectory(prefix="clip-job-") as temp:
         root = Path(temp)
         source = root / "source-video"
@@ -218,7 +261,7 @@ def process_job(job):
         update_job(job_id, progress=15, current_stage="Extracting audio for AI analysis", heartbeat_at=utc_now())
         extract_audio(source, wav)
         update_job(job_id, status="analyzing", progress=25, current_stage="Transcribing and scoring moments", heartbeat_at=utc_now())
-        segments, info = transcribe(wav)
+        segments, info = transcribe(wav, job_id, duration)
         energy = audio_energy(wav)
         moments = choose_windows(segments, energy, duration)
         update_job(job_id, progress=45, current_stage="Selected the five strongest moments", heartbeat_at=utc_now())
@@ -269,9 +312,14 @@ def process_job(job):
             raise RuntimeError("The worker did not create exactly five Shorts.")
         update_job(job_id, status="completed", progress=100, current_stage="Five Shorts are ready", error_message=None, heartbeat_at=utc_now())
         log(f"Completed job {job_id}: created 5 Shorts")
+    signal.alarm(0)
+    signal.signal(signal.SIGALRM, previous_handler)
+    stop_heartbeat()
 
 def main():
-    log("Worker starting. Waiting for queued video jobs.")
+    log("Worker starting.")
+    load_whisper_model()
+    log("Worker ready. Whisper model is warm and cached for subsequent jobs.")
     while True:
         try:
             job = claim_job()
@@ -282,6 +330,8 @@ def main():
             try:
                 process_job(job)
             except Exception as exc:
+                signal.alarm(0)
+                stop_heartbeat()
                 log(f"Job {job['id']} failed: {exc}")
                 try:
                     update_job(job["id"], status="failed", error_message=str(exc)[:1500],
