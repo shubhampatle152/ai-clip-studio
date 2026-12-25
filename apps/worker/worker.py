@@ -12,7 +12,7 @@ from pathlib import Path
 import numpy as np
 from faster_whisper import WhisperModel
 from supabase import create_client
-from ingestion import download_authorized_direct_url
+from ingestion import download_authorized_direct_url, download_platform_vod, platform_for_url
 
 SUPABASE_URL = os.environ["SUPABASE_URL"].rstrip("/")
 SUPABASE_SERVICE_ROLE_KEY = os.environ["SUPABASE_SERVICE_ROLE_KEY"]
@@ -93,12 +93,14 @@ def download_source(job, target):
             raise RuntimeError("The source video exceeds the worker size limit.")
         target.write_bytes(data)
     elif source.startswith("https://"):
-        download_authorized_direct_url(source, target, MAX_SOURCE_BYTES)
+        platform = platform_for_url(source)
+        if platform:
+            log(f"Downloading authorized public {platform} VOD.")
+            download_platform_vod(source, target, MAX_SOURCE_BYTES)
+        else:
+            download_authorized_direct_url(source, target, MAX_SOURCE_BYTES)
     else:
-        raise RuntimeError(
-            "Unsupported source. Use a private Storage upload or a public HTTPS direct video-file URL. "
-            "YouTube/Twitch watch-page links require a platform-approved or owner-authorized integration."
-        )
+        raise RuntimeError("Unsupported source. Use a private Storage upload or a public HTTPS video link.")
     if not target.exists() or target.stat().st_size == 0:
         raise RuntimeError("The source video could not be retrieved.")
 
@@ -170,11 +172,12 @@ def clean_title(text, number):
 
 def choose_windows(segments, energy, duration):
     """Return only distinct high-signal moments (0-5), never quota-filling time slices."""
-    if duration < 10:
+    if duration < 25:
         return []
     candidates = []
-    for start in np.arange(0.0, max(0.0, duration - 11.0) + 0.01, 2.0):
-        end = min(duration, start + min(25.0, duration))
+    window_size = min(45.0, duration)
+    for start in np.arange(0.0, max(0.0, duration - window_size) + 0.01, 2.0):
+        end = min(duration, start + window_size)
         overlapping = [seg for seg in segments if seg["end"] > start and seg["start"] < end]
         words = re.findall(r"[a-z']+", " ".join(seg["text"] for seg in overlapping).lower())
         hype_hits = sum(1 for word in words if word in HYPE)
@@ -273,8 +276,8 @@ def process_job(job):
         wav = root / "audio.wav"
         download_source(job, source)
         duration = media_duration(source)
-        if duration < 10:
-            raise RuntimeError("Video is shorter than 10 seconds; there is not enough footage for a Short.")
+        if duration < 25:
+            raise RuntimeError("Video is shorter than 25 seconds; there is not enough footage for a Short.")
         update_job(job_id, progress=15, current_stage="Extracting audio for AI analysis", heartbeat_at=utc_now())
         extract_audio(source, wav)
         update_job(job_id, status="analyzing", progress=25, current_stage="Transcribing and scoring moments", heartbeat_at=utc_now())
