@@ -50,6 +50,18 @@ def update_job(job_id, **values):
     supabase.table("jobs").update(values).eq("id", job_id).execute()
 
 def claim_job():
+    # Recover jobs abandoned by a crashed/restarted worker before any clip rendering began.
+    stale_before = datetime.fromtimestamp(time.time() - 180, timezone.utc).isoformat()
+    recovered = (supabase.table("jobs").update({
+        "status": "queued",
+        "progress": 2,
+        "current_stage": "Requeued after worker heartbeat timeout",
+        "worker_id": None,
+        "locked_at": None,
+        "heartbeat_at": utc_now()
+    }).in_("status", ["downloading", "analyzing"]).lt("heartbeat_at", stale_before).execute().data)
+    if recovered:
+        log(f"Requeued {len(recovered)} stale job(s) after heartbeat timeout.")
     pending = (supabase.table("jobs").select("*")
                .eq("status", "queued").order("created_at").limit(1).execute().data)
     if not pending:
