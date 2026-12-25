@@ -87,7 +87,7 @@ def download_platform_vod(url, target, max_bytes):
     if platform == "youtube" and cookie_secret:
         try:
             cookie_bytes = base64.b64decode(cookie_secret, validate=True)
-            if not cookie_bytes or b"\\t" not in cookie_bytes or b"\\n" not in cookie_bytes:
+            if not cookie_bytes or b"\t" not in cookie_bytes or b"\n" not in cookie_bytes:
                 raise ValueError("not a Netscape-format cookie file")
             handle = tempfile.NamedTemporaryFile(prefix="yt-cookies-", suffix=".txt", delete=False)
             cookie_path = handle.name
