@@ -167,6 +167,7 @@ export default function CreateProjectForm() {
       setFile(null);
       if (fileInput.current) fileInput.current.value = "";
       router.refresh();
+      router.push("/dashboard");
     } catch {
       if (supabase && uploadedPath) {
         try { await supabase.storage.from("source-videos").remove([uploadedPath]); } catch { /* preserve original error */ }
