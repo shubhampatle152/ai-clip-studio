@@ -134,8 +134,8 @@ def clean_title(text, number):
 def choose_windows(segments, energy, duration):
     # Five non-overlapping windows, each 15-30 seconds depending on source length.
     clip_len = min(30.0, duration / 5.0)
-    if clip_len < 15:
-        raise RuntimeError("The video must be at least 75 seconds long to create five Shorts.")
+    if clip_len < 10:
+        raise RuntimeError("The video must be at least 50 seconds long to create five distinct Shorts of 10 seconds or more.")
     step = clip_len / 15.0
     candidates = []
     last_start = max(0.0, duration - clip_len)
