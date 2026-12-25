@@ -49,6 +49,11 @@ def run(command):
 def update_job(job_id, **values):
     supabase.table("jobs").update(values).eq("id", job_id).execute()
 
+def ensure_not_cancelled(job_id):
+    rows = supabase.table("jobs").select("status").eq("id", job_id).limit(1).execute().data or []
+    if not rows or rows[0].get("status") == "cancelled":
+        raise InterruptedError("Processing cancelled by user.")
+
 def claim_job():
     # Recover jobs abandoned by a crashed/restarted worker before any clip rendering began.
     stale_before = datetime.fromtimestamp(time.time() - 180, timezone.utc).isoformat()
@@ -258,6 +263,7 @@ def job_timeout_handler(signum, frame):
 def process_job(job):
     job_id = job["id"]
     user_id = job["user_id"]
+    ensure_not_cancelled(job_id)
     start_heartbeat(job_id)
     previous_handler = signal.signal(signal.SIGALRM, job_timeout_handler)
     signal.alarm(JOB_TIMEOUT_SECONDS)
@@ -267,17 +273,21 @@ def process_job(job):
         wav = root / "audio.wav"
         download_source(job, source)
         duration = media_duration(source)
-        if duration < 50:
-            raise RuntimeError("Video is too short. At least 50 seconds are required to create five distinct Shorts (10 seconds each).")
+        if duration < 10:
+            raise RuntimeError("Video is shorter than 10 seconds; there is not enough footage for a Short.")
         update_job(job_id, progress=15, current_stage="Extracting audio for AI analysis", heartbeat_at=utc_now())
         extract_audio(source, wav)
         update_job(job_id, status="analyzing", progress=25, current_stage="Transcribing and scoring moments", heartbeat_at=utc_now())
         segments, info = transcribe(wav, job_id, duration)
         energy = audio_energy(wav)
         moments = choose_windows(segments, energy, duration)
-        update_job(job_id, progress=45, current_stage="Selected the five strongest moments", heartbeat_at=utc_now())
+        if not moments:
+            raise RuntimeError("No clear high-energy or interesting moment was detected. No filler clips were created.")
+        ensure_not_cancelled(job_id)
+        update_job(job_id, progress=45, current_stage=f"Selected {len(moments)} strong highlight(s)", heartbeat_at=utc_now())
         created = []
         for index, moment in enumerate(moments, start=1):
+            ensure_not_cancelled(job_id)
             start, end = moment["start"], moment["end"]
             clip_duration = end - start
             ass = root / f"captions-{index}.ass"
@@ -295,7 +305,8 @@ def process_job(job):
             ])
             run(["ffmpeg", "-y", "-ss", str(min(1.0, clip_duration / 3)), "-i", str(output),
                  "-frames:v", "1", "-q:v", "3", str(thumb)])
-            update_job(job_id, status="uploading", progress=80 + index * 3, current_stage=f"Saving Short {index} of 5", heartbeat_at=utc_now())
+            ensure_not_cancelled(job_id)
+            update_job(job_id, status="uploading", progress=80 + int(index / len(moments) * 15), current_stage=f"Saving highlight {index} of {len(moments)}", heartbeat_at=utc_now())
             video_path = f"{user_id}/{job_id}/short-{index}.mp4"
             thumb_path = f"{user_id}/{job_id}/short-{index}.jpg"
             supabase.storage.from_(OUTPUT_BUCKET).upload(video_path, output.read_bytes(),
@@ -319,10 +330,8 @@ def process_job(job):
                 "status": "ready"
             }).execute()
             created.append(video_path)
-        if len(created) != 5:
-            raise RuntimeError("The worker did not create exactly five Shorts.")
-        update_job(job_id, status="completed", progress=100, current_stage="Five Shorts are ready", error_message=None, heartbeat_at=utc_now())
-        log(f"Completed job {job_id}: created 5 Shorts")
+        update_job(job_id, status="completed", progress=100, current_stage=f"{len(created)} highlight(s) ready", error_message=None, heartbeat_at=utc_now())
+        log(f"Completed job {job_id}: created {len(created)} highlight(s)")
     signal.alarm(0)
     signal.signal(signal.SIGALRM, previous_handler)
     stop_heartbeat()
