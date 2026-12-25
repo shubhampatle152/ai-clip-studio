@@ -213,8 +213,8 @@ def process_job(job):
         wav = root / "audio.wav"
         download_source(job, source)
         duration = media_duration(source)
-        if duration < 75:
-            raise RuntimeError("Video is too short. At least 75 seconds are required for five Shorts.")
+        if duration < 50:
+            raise RuntimeError("Video is too short. At least 50 seconds are required to create five distinct Shorts (10 seconds each).")
         update_job(job_id, progress=15, current_stage="Extracting audio for AI analysis", heartbeat_at=utc_now())
         extract_audio(source, wav)
         update_job(job_id, status="analyzing", progress=25, current_stage="Transcribing and scoring moments", heartbeat_at=utc_now())
