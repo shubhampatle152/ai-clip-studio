@@ -499,6 +499,8 @@ def make_custom_ass(caption_text, duration, style, path):
     path.write_text("\n".join(lines), encoding="utf-8")
 
 def claim_render_job():
+    stale_before = datetime.fromtimestamp(time.time() - 900, timezone.utc).isoformat()
+    supabase.table("clip_render_jobs").update({"status": "queued", "updated_at": utc_now()}).eq("status", "processing").lt("updated_at", stale_before).execute()
     pending = (supabase.table("clip_render_jobs").select("*").eq("status", "queued").order("created_at").limit(1).execute().data or [])
     if not pending: return None
     row = pending[0]
