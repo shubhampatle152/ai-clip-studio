@@ -24,6 +24,7 @@ function safeFileName(value: string) {
 export default function CreateProjectForm() {
   const [name, setName] = useState("");
   const [sourceUrl, setSourceUrl] = useState("");
+  const [fallbackSourceUrl, setFallbackSourceUrl] = useState("");
   const [file, setFile] = useState<File | null>(null);
   const [loading, setLoading] = useState(false);
   const [message, setMessage] = useState("");
@@ -36,6 +37,7 @@ export default function CreateProjectForm() {
     if (loading) return;
 
     const urlValue = sourceUrl.trim();
+    const fallbackValue = fallbackSourceUrl.trim();
     if ((!file && !urlValue) || (file && urlValue)) {
       setSuccess(false);
       setMessage("Choose either a video file or a video link, not both.");
@@ -43,6 +45,7 @@ export default function CreateProjectForm() {
     }
 
     let parsed: URL | null = null;
+    let fallbackParsed: URL | null = null;
     if (!file) {
       try {
         parsed = new URL(urlValue);
@@ -51,6 +54,16 @@ export default function CreateProjectForm() {
         setSuccess(false);
         setMessage("Please enter a valid video URL starting with https://");
         return;
+      }
+      if (fallbackValue) {
+        try {
+          fallbackParsed = new URL(fallbackValue);
+          if (fallbackParsed.protocol !== "https:" || !fallbackParsed.hostname || fallbackParsed.toString() === parsed?.toString()) throw new Error("Invalid backup URL");
+        } catch {
+          setSuccess(false);
+          setMessage("Please enter a different backup video link starting with https://");
+          return;
+        }
       }
     }
 
@@ -126,6 +139,7 @@ export default function CreateProjectForm() {
         user_id: user.id,
         project_id: project.id,
         source_url: jobSource,
+        fallback_source_url: fallbackParsed?.toString() ?? null,
         source_platform: sourcePlatform,
         title: projectName,
         status: "queued",
@@ -152,6 +166,7 @@ export default function CreateProjectForm() {
         : "Project saved and queued. The processing worker will analyze it automatically. Track progress in your dashboard.");
       setName("");
       setSourceUrl("");
+      setFallbackSourceUrl("");
       setFile(null);
       if (fileInput.current) fileInput.current.value = "";
       router.refresh();
@@ -181,6 +196,7 @@ export default function CreateProjectForm() {
       </div>
       <div className="flex items-center gap-3 text-[10px] uppercase tracking-widest text-slate-600"><span className="h-px flex-1 bg-white/10"/><span>or use a link</span><span className="h-px flex-1 bg-white/10"/></div>
       <div><label htmlFor="source-url" className="mb-2 block text-xs font-medium text-slate-400">Video URL</label><div className="flex items-center gap-2 rounded-xl border border-white/10 bg-black/20 px-3 focus-within:border-violet-400"><Link2 size={17} className="shrink-0 text-slate-500"/><input id="source-url" type="url" value={sourceUrl} onChange={(e)=>{setSourceUrl(e.target.value);if(e.target.value.trim()){setFile(null);if(fileInput.current)fileInput.current.value="";}}} placeholder="YouTube / Twitch / Kick VOD link or direct MP4 URL" className="min-w-0 flex-1 bg-transparent py-3 text-sm text-white outline-none placeholder:text-slate-600"/></div><p className="mt-2 text-[11px] leading-5 text-slate-600">Use only videos you own or have permission to process. Public YouTube, Twitch or Kick VOD links are accepted for best-effort server processing; active live streams and private/login-restricted videos are not supported. You can also use a direct HTTPS MP4/WebM/MOV link. You do not need to download the source video to your phone.</p></div>
+      <div><label htmlFor="fallback-source-url" className="mb-2 block text-xs font-medium text-slate-400">Backup video link (optional)</label><div className="flex items-center gap-2 rounded-xl border border-white/10 bg-black/20 px-3 focus-within:border-violet-400"><Link2 size={17} className="shrink-0 text-slate-500"/><input id="fallback-source-url" type="url" value={fallbackSourceUrl} onChange={(e)=>setFallbackSourceUrl(e.target.value)} placeholder="Paste an alternate Twitch / Kick / direct video link" className="min-w-0 flex-1 bg-transparent py-3 text-sm text-white outline-none placeholder:text-slate-600"/></div><p className="mt-2 text-[11px] leading-5 text-slate-600">If the first link is blocked or unavailable, the worker automatically tries this alternate source in the same job. Use another link to content you own or are authorized to process.</p></div>
       <button disabled={loading} className="flex w-full items-center justify-center gap-2 rounded-xl bg-violet-500 px-5 py-3 text-sm font-semibold text-white transition hover:bg-violet-400 disabled:cursor-not-allowed disabled:opacity-60">{loading ? <LoaderCircle size={17} className="animate-spin"/> : <UploadCloud size={17}/>} {loading ? (file ? "Uploading video..." : "Saving project...") : "Create clips from video"}</button>
       {message && <p role="status" aria-live="polite" className={`rounded-xl border p-3 text-xs leading-5 ${success ? "border-emerald-400/20 bg-emerald-400/5 text-emerald-200" : "border-rose-400/20 bg-rose-400/5 text-rose-200"}`}>{message}</p>}
     </form>
