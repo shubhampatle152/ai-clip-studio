@@ -103,8 +103,9 @@ def claim_job():
       .lt("attempts", 3).execute().data or [])
     return claimed[0] if claimed else None
 
-def download_source(job, target):
-    source = (job.get("source_url") or "").strip()
+def _download_one_source(source, target):
+    source = (source or "").strip()
+    target.unlink(missing_ok=True)
     if source.startswith("storage://"):
         object_path = source[len("storage://"):]
         if not object_path or object_path.startswith("/") or ".." in Path(object_path).parts:
@@ -124,6 +125,33 @@ def download_source(job, target):
         raise RuntimeError("Unsupported source. Use a private Storage upload or a public HTTPS video link.")
     if not target.exists() or target.stat().st_size == 0:
         raise RuntimeError("The source video could not be retrieved.")
+
+
+def download_source(job, target):
+    primary = (job.get("source_url") or "").strip()
+    backup = (job.get("fallback_source_url") or "").strip()
+    try:
+        _download_one_source(primary, target)
+        return
+    except Exception as primary_error:
+        if not backup or backup == primary:
+            raise
+        log(f"Primary source failed; automatically trying the configured backup source: {primary_error}")
+        try:
+            _download_one_source(backup, target)
+            update_job(
+                job["id"],
+                current_stage="Primary source unavailable; backup source retrieved",
+                error_message=None,
+                heartbeat_at=utc_now(),
+            )
+            log("Backup source retrieval succeeded.")
+        except Exception as backup_error:
+            target.unlink(missing_ok=True)
+            raise RuntimeError(
+                f"Primary source failed: {primary_error}. "
+                f"Backup source also failed: {backup_error}"
+            ) from backup_error
 
 def media_duration(path):
     raw = run(["ffprobe", "-v", "error", "-show_entries", "format=duration",
