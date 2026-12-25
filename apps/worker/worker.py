@@ -425,6 +425,7 @@ def process_job(job):
             ass = root / f"captions-{index}.ass"
             make_ass(segments, start, end, ass)
             output = root / f"short-{index}.mp4"
+            base_output = root / f"base-short-{index}.mp4"
             thumb = root / f"thumb-{index}.jpg"
             update_job(job_id, status="cropping", progress=45 + index * 7, current_stage=f"Rendering Short {index} of 5", heartbeat_at=utc_now())
             # Follow a stable facecam when detected; otherwise follow the main motion region.
@@ -436,20 +437,24 @@ def process_job(job):
                 crop_x = int(max(0, min(scaled_width - 1080, visual.get("crop_center", 0.5) * scaled_width - 540)))
             except Exception:
                 crop_x = "(iw-1080)/2"
-            # Burn word-synchronised karaoke captions into a browser-friendly 9:16 MP4.
-            run([
-                "ffmpeg", "-y", "-ss", str(start), "-i", str(source), "-t", str(clip_duration),
-                "-vf", f"scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920:{crop_x}:(ih-1920)/2,subtitles={ass}:fontsdir=/usr/share/fonts/truetype/dejavu",
-                "-map", "0:v:0", "-map", "0:a?", "-c:v", "libx264", "-preset", "veryfast",
-                "-crf", "23", "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart",
-                str(output)
-            ])
+            crop_filter = f"scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920:{crop_x}:(ih-1920)/2"
+            # Keep a clean master so captions can be changed and rendered again.
+            run(["ffmpeg", "-y", "-ss", str(start), "-i", str(source), "-t", str(clip_duration),
+                 "-vf", crop_filter, "-map", "0:v:0", "-map", "0:a?", "-c:v", "libx264", "-preset", "veryfast",
+                 "-crf", "23", "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", str(base_output)])
+            run(["ffmpeg", "-y", "-i", str(base_output),
+                 "-vf", f"subtitles={ass}:fontsdir=/usr/share/fonts/truetype/dejavu",
+                 "-map", "0:v:0", "-map", "0:a?", "-c:v", "libx264", "-preset", "veryfast",
+                 "-crf", "23", "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", str(output)])
             run(["ffmpeg", "-y", "-ss", str(min(1.0, clip_duration / 3)), "-i", str(output),
                  "-frames:v", "1", "-q:v", "3", str(thumb)])
             ensure_not_cancelled(job_id)
             update_job(job_id, status="uploading", progress=80 + int(index / len(moments) * 15), current_stage=f"Saving highlight {index} of {len(moments)}", heartbeat_at=utc_now())
             video_path = f"{user_id}/{job_id}/short-{index}.mp4"
             thumb_path = f"{user_id}/{job_id}/short-{index}.jpg"
+            base_video_path = f"{user_id}/{job_id}/base-short-{index}.mp4"
+            supabase.storage.from_(OUTPUT_BUCKET).upload(base_video_path, base_output.read_bytes(),
+                file_options={"content-type": "video/mp4", "upsert": "true"})
             supabase.storage.from_(OUTPUT_BUCKET).upload(video_path, output.read_bytes(),
                 file_options={"content-type": "video/mp4", "upsert": "true"})
             supabase.storage.from_("clip-thumbnails").upload(thumb_path, thumb.read_bytes(),
@@ -468,6 +473,7 @@ def process_job(job):
                 "caption_text": caption_text,
                 "caption_style": {"preset": "bold-white-bottom", "burned_in": True},
                 "video_path": video_path,
+                "base_video_path": base_video_path,
                 "thumbnail_path": thumb_path,
                 "status": "ready"
             }).execute()
@@ -478,12 +484,59 @@ def process_job(job):
     signal.signal(signal.SIGALRM, previous_handler)
     stop_heartbeat()
 
+def make_custom_ass(caption_text, duration, style, path):
+    presets = {"bold-white-bottom": ("Arial", 58, "&H00FFFFFF", 4), "yellow-pop": ("Arial", 60, "&H0000D7FF", 5), "clean-white": ("Arial", 48, "&H00FFFFFF", 2)}
+    font, size, color, outline = presets.get(style, presets["bold-white-bottom"])
+    lines = ["[Script Info]", "ScriptType: v4.00+", "PlayResX: 1080", "PlayResY: 1920", "WrapStyle: 2", "ScaledBorderAndShadow: yes", "", "[V4+ Styles]",
+             "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding",
+             f"Style: Default,{font},{size},{color},&H0000D7FF,&H00101010,&H80000000,-1,0,0,0,100,100,0,0,1,{outline},1,2,70,70,170,1", "", "[Events]", "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text"]
+    words = (caption_text or "").split()
+    chunks = [words[i:i + 4] for i in range(0, len(words), 4)] or [[" "]]
+    for index, chunk in enumerate(chunks):
+        start = duration * index / len(chunks); end = duration * (index + 1) / len(chunks)
+        caption = ass_escape(" ".join(chunk))
+        lines.append(f"Dialogue: 0,{ass_time(start)},{ass_time(end)},Default,,0,0,0,,{caption}")
+    path.write_text("\n".join(lines), encoding="utf-8")
+
+def claim_render_job():
+    pending = (supabase.table("clip_render_jobs").select("*").eq("status", "queued").order("created_at").limit(1).execute().data or [])
+    if not pending: return None
+    row = pending[0]
+    claimed = (supabase.table("clip_render_jobs").update({"status": "processing", "updated_at": utc_now()}).eq("id", row["id"]).eq("status", "queued").execute().data or [])
+    return claimed[0] if claimed else None
+
+def process_render_job(task):
+    task_id = task["id"]
+    try:
+        rows = (supabase.table("clips").select("id,video_path,base_video_path,duration_seconds").eq("id", task["clip_id"]).eq("user_id", task["user_id"]).limit(1).execute().data or [])
+        if not rows: raise RuntimeError("Clip no longer exists.")
+        clip = rows[0]
+        if not clip.get("base_video_path"): raise RuntimeError("This older clip has no clean master; regenerate it to enable caption re-rendering.")
+        with tempfile.TemporaryDirectory(prefix="clip-edit-") as temp:
+            root = Path(temp); base = root / "base.mp4"; ass = root / "custom-captions.ass"; output = root / "edited.mp4"
+            base.write_bytes(supabase.storage.from_(OUTPUT_BUCKET).download(clip["base_video_path"]))
+            duration = float(clip.get("duration_seconds") or media_duration(base))
+            preset = (task.get("caption_style") or {}).get("preset", "bold-white-bottom")
+            make_custom_ass(task.get("caption_text", ""), duration, preset, ass)
+            run(["ffmpeg", "-y", "-i", str(base), "-vf", f"subtitles={ass}:fontsdir=/usr/share/fonts/truetype/dejavu", "-map", "0:v:0", "-map", "0:a?", "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", str(output)])
+            supabase.storage.from_(OUTPUT_BUCKET).upload(clip["video_path"], output.read_bytes(), file_options={"content-type": "video/mp4", "upsert": "true"})
+        supabase.table("clips").update({"title": task.get("title"), "caption_text": task.get("caption_text", ""), "caption_style": task.get("caption_style") or {"preset": "bold-white-bottom", "burned_in": True}}).eq("id", clip["id"]).execute()
+        supabase.table("clip_render_jobs").update({"status": "completed", "updated_at": utc_now(), "error_message": None}).eq("id", task_id).execute()
+        log("Re-rendered clip " + clip["id"] + " with custom captions.")
+    except Exception as exc:
+        log("Clip render " + task_id + " failed: " + str(exc))
+        supabase.table("clip_render_jobs").update({"status": "failed", "error_message": str(exc)[:1000], "updated_at": utc_now()}).eq("id", task_id).execute()
+
 def main():
     log("Worker starting.")
     load_whisper_model()
     log("Worker ready. Whisper model is warm and cached for subsequent jobs.")
     while True:
         try:
+            render_task = claim_render_job()
+            if render_task:
+                process_render_job(render_task)
+                continue
             job = claim_job()
             if not job:
                 time.sleep(POLL_SECONDS)
