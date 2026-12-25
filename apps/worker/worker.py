@@ -12,7 +12,7 @@ from pathlib import Path
 import numpy as np
 from faster_whisper import WhisperModel
 from supabase import create_client
-from ingestion import (download_authorized_direct_url, download_platform_vod, platform_for_url, platform_video_duration, download_platform_audio, download_platform_section)
+from ingestion import (download_authorized_direct_url, download_platform_vod, platform_for_url, platform_video_duration, download_platform_audio, download_platform_section, download_platform_full_fallback)
 from visual_analysis import analyze_video
 
 SUPABASE_URL = os.environ["SUPABASE_URL"].rstrip("/")
@@ -466,12 +466,25 @@ def process_job(job):
                 if duration < 25:
                     raise RuntimeError("Video is shorter than 25 seconds; there is not enough footage for a Short.")
                 audio_source = root / "source-audio"
-                download_platform_audio(source_url, audio_source, MAX_SOURCE_BYTES)
+                full_vod_source = None
+                try:
+                    download_platform_audio(source_url, audio_source, MAX_SOURCE_BYTES)
+                    analysis_source = audio_source
+                    log("Fast Mode: audio-only VOD import succeeded.")
+                except Exception as audio_error:
+                    log(f"Audio-only import failed; trying the NeonClipping-style full VOD importer: {audio_error}")
+                    full_vod_source = root / "full-vod-source.mp4"
+                    download_platform_full_fallback(source_url, full_vod_source, MAX_SOURCE_BYTES)
+                    duration = media_duration(full_vod_source)
+                    analysis_source = full_vod_source
                 update_job(job_id, progress=15, current_stage="Extracting audio for AI analysis",
                            heartbeat_at=utc_now())
-                extract_audio(audio_source, wav)
+                extract_audio(analysis_source, wav)
                 visual = {"motion": [], "cuts": [], "step": 4.0, "crop_center": 0.5}
-                log("Fast Mode: audio-only source retrieved; full VOD video was not downloaded.")
+                if full_vod_source:
+                    log("Fallback full VOD imported; video will be reused for every selected clip.")
+                else:
+                    log("Fast Mode: audio-only source retrieved; selected video sections will be fetched after analysis.")
             else:
                 download_source(job, source)
                 duration = media_duration(source)
@@ -502,6 +515,7 @@ def process_job(job):
             update_job(job_id, progress=45, current_stage=f"Selected {len(moments)} strong highlight(s)",
                        heartbeat_at=utc_now())
             created = []
+            full_vod_fallback = full_vod_source if platform else None
 
             for index, moment in enumerate(moments, start=1):
                 ensure_not_cancelled(job_id)
@@ -514,10 +528,21 @@ def process_job(job):
                                progress=45 + int((index - 1) / len(moments) * 10),
                                current_stage=f"Fetching selected video section {index} of {len(moments)}",
                                heartbeat_at=utc_now())
-                    render_source = root / f"selected-section-{index}.mp4"
-                    download_platform_section(source_url, start_seconds, end_seconds,
-                                              render_source, MAX_SOURCE_BYTES)
-                    seek_seconds = 0.0
+                    if full_vod_fallback is not None:
+                        render_source = full_vod_fallback
+                        seek_seconds = start_seconds
+                    else:
+                        render_source = root / f"selected-section-{index}.mp4"
+                        try:
+                            download_platform_section(source_url, start_seconds, end_seconds,
+                                                      render_source, MAX_SOURCE_BYTES)
+                            seek_seconds = 0.0
+                        except Exception as section_error:
+                            log(f"Selected-section extraction failed; trying full VOD fallback: {section_error}")
+                            full_vod_fallback = root / "full-vod-fallback.mp4"
+                            download_platform_full_fallback(source_url, full_vod_fallback, MAX_SOURCE_BYTES)
+                            render_source = full_vod_fallback
+                            seek_seconds = start_seconds
                     actual_duration = media_duration(render_source)
                     if actual_duration < 25:
                         raise RuntimeError(f"Selected section {index} is shorter than 25 seconds after platform trimming.")
