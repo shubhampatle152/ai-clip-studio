@@ -62,7 +62,7 @@ def download_platform_vod(url, target, max_bytes):
     output_template = str(target.parent / "platform-source.%(ext)s")
     command = [
         "yt-dlp", "--ignore-config", "--no-warnings", "--no-progress",
-        "--no-playlist", "--no-cookies", "--no-cache-dir",
+        "--no-playlist", "--match-filter", "!is_live", "--no-cookies", "--no-cache-dir",
         "--socket-timeout", "30", "--retries", "2", "--fragment-retries", "2",
         "--max-filesize", str(max_bytes), "--format",
         "best[height<=720][ext=mp4]/best[height<=720]/best",
@@ -79,7 +79,7 @@ def download_platform_vod(url, target, max_bytes):
         detail = (result.stderr or result.stdout or "yt-dlp could not read this video").strip()
         detail = detail[-1800:]
         raise RuntimeError(
-            "Could not download this public VOD. It may be private, live-only, "
+            "Could not download this public VOD. It may be an active live stream, private, "
             "age/login restricted, unavailable, or blocked by the platform. "
             + detail
         )
