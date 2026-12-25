@@ -3,9 +3,12 @@
 Only accept public, non-authenticated URLs from supported platforms. This does
 not bypass private streams, DRM, login walls, or platform access controls.
 """
+import base64
 import ipaddress
+import os
 import socket
 import subprocess
+import tempfile
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -64,9 +67,32 @@ is currently needed because ffmpeg cuts multiple non-contiguous highlight ranges
     if not platform_for_url(url):
         raise RuntimeError("Only YouTube, Twitch and Kick public video links are supported.")
     output_template = str(target.parent / "platform-source.%(ext)s")
+    cookie_path = None
+    cookie_args = ["--no-cookies"]
+    # Optional authenticated YouTube session, supplied by the operator as a
+    # Railway secret. Never accept cookies from a URL or expose them to clients/logs.
+    cookie_secret = os.getenv("YOUTUBE_COOKIES_BASE64", "").strip()
+    if platform_for_url(url) == "youtube" and cookie_secret:
+        try:
+            cookie_bytes = base64.b64decode(cookie_secret, validate=True)
+            if not cookie_bytes or b"\t" not in cookie_bytes or b"\n" not in cookie_bytes:
+                raise ValueError("not a Netscape-format cookie file")
+            handle = tempfile.NamedTemporaryFile(prefix="yt-cookies-", suffix=".txt", delete=False)
+            cookie_path = handle.name
+            try:
+                os.chmod(cookie_path, 0o600)
+                handle.write(cookie_bytes)
+            finally:
+                handle.close()
+            cookie_args = ["--cookies", cookie_path]
+        except Exception as exc:
+            if cookie_path:
+                Path(cookie_path).unlink(missing_ok=True)
+            raise RuntimeError("YOUTUBE_COOKIES_BASE64 is invalid. Supply a base64-encoded Netscape cookies.txt export.") from exc
+
     command = [
         "yt-dlp", "--ignore-config", "--no-warnings", "--no-progress",
-        "--no-playlist", "--match-filter", "!is_live", "--no-cookies", "--no-cache-dir",
+        "--no-playlist", "--match-filter", "!is_live", *cookie_args, "--no-cache-dir",
         "--socket-timeout", "30", "--retries", "2", "--fragment-retries", "2",
         "--max-filesize", str(max_bytes),
         # Use the best format actually exposed by this specific video.
@@ -80,6 +106,9 @@ is currently needed because ffmpeg cuts multiple non-contiguous highlight ranges
         )
     except subprocess.TimeoutExpired as exc:
         raise RuntimeError("The platform video download timed out (20-minute limit).") from exc
+    finally:
+        if cookie_path:
+            Path(cookie_path).unlink(missing_ok=True)
     if result.returncode:
         detail = (result.stderr or result.stdout or "yt-dlp could not read this video").strip()
         detail = detail[-1800:]
