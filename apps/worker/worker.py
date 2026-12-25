@@ -25,9 +25,9 @@ WHISPER_COMPUTE = os.getenv("WHISPER_COMPUTE_TYPE", "int8")
 WHISPER_BEAM_SIZE = int(os.getenv("WHISPER_BEAM_SIZE", "1"))
 CPU_THREADS = int(os.getenv("WORKER_CPU_THREADS", str(min(4, os.cpu_count() or 2))))
 HEARTBEAT_SECONDS = int(os.getenv("WORKER_HEARTBEAT_SECONDS", "15"))
-JOB_TIMEOUT_SECONDS = int(os.getenv("WORKER_JOB_TIMEOUT_SECONDS", "900"))
-COMMAND_TIMEOUT_SECONDS = int(os.getenv("WORKER_COMMAND_TIMEOUT_SECONDS", "600"))
-MAX_SOURCE_BYTES = int(os.getenv("MAX_SOURCE_BYTES", str(500 * 1024 * 1024)))
+JOB_TIMEOUT_SECONDS = int(os.getenv("WORKER_JOB_TIMEOUT_SECONDS", "21600"))
+COMMAND_TIMEOUT_SECONDS = int(os.getenv("WORKER_COMMAND_TIMEOUT_SECONDS", "14400"))
+MAX_SOURCE_BYTES = int(os.getenv("MAX_SOURCE_BYTES", str(2 * 1024 * 1024 * 1024)))
 
 supabase = create_client(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY)
 model = None
@@ -143,16 +143,21 @@ def transcribe(wav, job_id, duration):
     return result, info
 
 def audio_energy(wav):
+    """Compute two-second RMS windows without loading a multi-hour WAV into RAM."""
     import wave
+    values = []
     with wave.open(str(wav), "rb") as f:
         rate = f.getframerate()
-        frames = f.readframes(f.getnframes())
-    samples = np.frombuffer(frames, dtype=np.int16).astype(np.float32) / 32768.0
-    hop = rate * 2
-    values = []
-    for i in range(0, len(samples), hop):
-        chunk = samples[i:i + hop]
-        values.append(float(np.sqrt(np.mean(chunk * chunk))) if len(chunk) else 0.0)
+        channels = f.getnchannels()
+        hop_frames = rate * 2
+        while True:
+            frames = f.readframes(hop_frames)
+            if not frames:
+                break
+            samples = np.frombuffer(frames, dtype=np.int16).astype(np.float32) / 32768.0
+            if channels > 1:
+                samples = samples.reshape(-1, channels).mean(axis=1)
+            values.append(float(np.sqrt(np.mean(samples * samples))) if samples.size else 0.0)
     return values
 
 HYPE = {
