@@ -53,14 +53,21 @@ def analyze_video(video_path: str | Path, duration: float, step_seconds: float =
     motion, cuts, motion_centres, face_centres = [], [], [], []
     previous_gray = None
     previous_hist = None
+    fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
+    frame_step = max(1, int(round(fps * step_seconds))) if fps > 0 else 1
     frame_index = 0
-    timestamp = 0.0
+    sample_index = 0
     try:
-        while timestamp < duration:
-            cap.set(cv2.CAP_PROP_POS_MSEC, timestamp * 1000.0)
+        # Decode the stream once in order; repeated timestamp seeks are slow
+        # for long-GOP MP4 files and can stall the worker on some recordings.
+        while True:
             ok, frame = cap.read()
             if not ok or frame is None:
                 break
+            if frame_index % frame_step != 0:
+                frame_index += 1
+                continue
+
             height, width = frame.shape[:2]
             sample_width = 320
             sample_height = max(1, int(height * sample_width / max(1, width)))
@@ -89,12 +96,11 @@ def analyze_video(video_path: str | Path, duration: float, step_seconds: float =
                 correlation = cv2.compareHist(previous_hist, hist, cv2.HISTCMP_CORREL)
                 cut_score = float(np.clip(1.0 - correlation, 0.0, 1.0))
 
-            if cascade is not None and frame_index % 4 == 0:
+            if cascade is not None and sample_index % 4 == 0:
                 faces = cascade.detectMultiScale(
                     gray, scaleFactor=1.1, minNeighbors=4, minSize=(20, 20)
                 )
                 if len(faces):
-                    # Prefer the largest detected face; ignore tiny HUD-like boxes.
                     x, y, w, h = max(faces, key=lambda box: int(box[2]) * int(box[3]))
                     if w * h >= sample_width * sample_height * 0.003:
                         face_centres.append((x + w / 2) / sample_width)
@@ -104,8 +110,10 @@ def analyze_video(video_path: str | Path, duration: float, step_seconds: float =
             motion_centres.append(motion_center)
             previous_gray = gray
             previous_hist = hist
+            sample_index += 1
             frame_index += 1
-            timestamp += step_seconds
+            if sample_index % 10 == 0:
+                log.info("Visual analysis sampled %d frames.", sample_index)
     finally:
         cap.release()
 
