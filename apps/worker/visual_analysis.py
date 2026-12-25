@@ -40,7 +40,7 @@ def analyze_video(video_path: str | Path, duration: float, step_seconds: float =
     if not cap.isOpened():
         log.warning("Could not open video for visual analysis.")
         count = max(1, int(np.ceil(duration / step_seconds)))
-        return {"motion": [0.0] * count, "cuts": [0.0] * count, "crop_center": 0.5}
+        return {"motion": [], "cuts": [], "crop_center": 0.5, "step": step_seconds}
 
     cascade = None
     try:
