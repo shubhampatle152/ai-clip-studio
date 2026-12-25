@@ -1,10 +1,12 @@
-"""Safe ingestion for authorized, directly downloadable video files.
+"""Authorized video ingestion for direct files and public platform VODs.
 
-Platform watch-page URLs are intentionally not treated as media URLs. Use a
-platform-approved export/API or an owner-authorized direct media URL instead.
+Only accept public, non-authenticated URLs from supported platforms. This does
+not bypass private streams, DRM, login walls, or platform access controls.
 """
 import ipaddress
 import socket
+import subprocess
+from pathlib import Path
 from urllib.parse import urlparse
 
 import requests
@@ -13,8 +15,22 @@ MAX_REDIRECTS = 5
 CHUNK_SIZE = 1024 * 1024
 PLATFORM_HOSTS = {
     "youtube.com", "www.youtube.com", "m.youtube.com", "youtu.be",
-    "twitch.tv", "www.twitch.tv", "clips.twitch.tv",
+    "twitch.tv", "www.twitch.tv", "m.twitch.tv", "clips.twitch.tv",
+    "kick.com", "www.kick.com", "m.kick.com",
 }
+PLATFORM_SUFFIXES = (".youtube.com", ".twitch.tv", ".kick.com")
+
+
+def platform_for_url(url):
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").lower().rstrip(".")
+    if host in {"youtube.com", "www.youtube.com", "m.youtube.com", "youtu.be"} or host.endswith(".youtube.com"):
+        return "youtube"
+    if host in {"twitch.tv", "www.twitch.tv", "m.twitch.tv", "clips.twitch.tv"} or host.endswith(".twitch.tv"):
+        return "twitch"
+    if host in {"kick.com", "www.kick.com", "m.kick.com"} or host.endswith(".kick.com"):
+        return "kick"
+    return None
 
 
 def _validate_public_https_url(url):
@@ -24,11 +40,8 @@ def _validate_public_https_url(url):
     if parsed.username or parsed.password:
         raise RuntimeError("Video URLs containing embedded credentials are not accepted.")
     host = parsed.hostname.lower().rstrip(".")
-    if host in PLATFORM_HOSTS or host.endswith(".youtube.com") or host.endswith(".twitch.tv"):
-        raise RuntimeError(
-            "This is a platform watch-page link, not a direct video file. "
-            "YouTube/Twitch watch links need a platform-approved or owner-authorized source integration."
-        )
+    if host in PLATFORM_HOSTS or host.endswith(PLATFORM_SUFFIXES):
+        raise RuntimeError("Platform watch-page URLs must use the platform VOD downloader.")
     try:
         addresses = socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
     except socket.gaierror as exc:
@@ -40,6 +53,47 @@ def _validate_public_https_url(url):
         if not ip.is_global:
             raise RuntimeError("Private or local network video hosts are blocked.")
     return host
+
+
+def download_platform_vod(url, target, max_bytes):
+    """Download a public VOD with yt-dlp; never supplies cookies or credentials."""
+    if not platform_for_url(url):
+        raise RuntimeError("Only YouTube, Twitch and Kick public video links are supported.")
+    output_template = str(target.parent / "platform-source.%(ext)s")
+    command = [
+        "yt-dlp", "--ignore-config", "--no-warnings", "--no-progress",
+        "--no-playlist", "--no-cookies", "--no-cache-dir",
+        "--socket-timeout", "30", "--retries", "2", "--fragment-retries", "2",
+        "--max-filesize", str(max_bytes), "--format",
+        "best[height<=720][ext=mp4]/best[height<=720]/best",
+        "--merge-output-format", "mp4", "--output", output_template, url,
+    ]
+    try:
+        result = subprocess.run(
+            command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, timeout=1200,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError("The platform video download timed out (20-minute limit).") from exc
+    if result.returncode:
+        detail = (result.stderr or result.stdout or "yt-dlp could not read this video").strip()
+        detail = detail[-1800:]
+        raise RuntimeError(
+            "Could not download this public VOD. It may be private, live-only, "
+            "age/login restricted, unavailable, or blocked by the platform. "
+            + detail
+        )
+    candidates = [
+        p for p in target.parent.glob("platform-source.*")
+        if p.is_file() and p.stat().st_size > 0
+    ]
+    if not candidates:
+        raise RuntimeError("The platform did not provide a downloadable video file.")
+    source = max(candidates, key=lambda p: p.stat().st_size)
+    if source.stat().st_size > max_bytes:
+        source.unlink(missing_ok=True)
+        raise RuntimeError("The downloaded source video exceeds the worker size limit.")
+    source.replace(target)
 
 
 def download_authorized_direct_url(url, target, max_bytes):
