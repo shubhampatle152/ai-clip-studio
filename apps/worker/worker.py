@@ -316,7 +316,7 @@ def make_ass(segments, start, end, path):
             parts = []
             for word_start, word_end, token in group:
                 duration_cs = max(1, int(round((word_end - word_start) * 100)))
-                parts.append("{\\\\k" + str(duration_cs) + "}" + ass_escape(token))
+                parts.append("{\\k" + str(duration_cs) + "}" + ass_escape(token))
             caption = " ".join(parts)
             lines.append(f"Dialogue: 0,{ass_time(a-start)},{ass_time(b-start)},Default,,0,0,0,,{caption}")
     else:
@@ -328,7 +328,7 @@ def make_ass(segments, start, end, path):
             caption = ass_escape(segment["text"].strip())
             if caption:
                 lines.append(f"Dialogue: 0,{ass_time(a-start)},{ass_time(b-start)},Default,,0,0,0,,{caption}")
-    path.write_text("\\n".join(lines), encoding="utf-8")
+    path.write_text("\n".join(lines), encoding="utf-8")
 
 
 def heartbeat_loop(job_id):
