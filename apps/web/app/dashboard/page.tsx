@@ -104,7 +104,7 @@ export default async function DashboardPage() {
                     {clip.downloadUrl ? <a href={clip.downloadUrl} className="mt-3 inline-flex w-full items-center justify-center gap-2 rounded-lg bg-violet-500 px-3 py-2.5 text-xs font-semibold text-white hover:bg-violet-400"><Download size={14}/> Download MP4</a> : <p className="mt-3 text-xs text-rose-300">Download link unavailable</p>}
                   </div>
                 </article>)}
-              </div> : job.status !== "failed" ? <div className="mt-5 flex items-center gap-2 text-xs text-slate-500"><LoaderCircle size={14} className="animate-spin"/> Your selected highlights will appear here as they are processed.</div> : null}
+              </div> : !["failed", "cancelled"].includes(job.status) ? <div className="mt-5 flex items-center gap-2 text-xs text-slate-500"><LoaderCircle size={14} className="animate-spin"/> Your selected highlights will appear here as they are processed.</div> : job.status === "cancelled" ? <p className="mt-4 text-xs text-slate-400">Processing was cancelled. Any clips already completed remain available above.</p> : null}
             </section>;
           })}
         </div>}
