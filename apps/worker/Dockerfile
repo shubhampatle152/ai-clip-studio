@@ -9,6 +9,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg libgomp1
 WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
-COPY worker.py ingestion.py .
+COPY worker.py ingestion.py visual_analysis.py .
 
 CMD ["python", "worker.py"]
