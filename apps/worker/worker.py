@@ -164,60 +164,46 @@ def clean_title(text, number):
     return title[:90] or f"Highlight {number}"
 
 def choose_windows(segments, energy, duration):
-    # Five non-overlapping windows, each 15-30 seconds depending on source length.
-    clip_len = min(30.0, duration / 5.0)
-    if clip_len < 10:
-        raise RuntimeError("The video must be at least 50 seconds long to create five distinct Shorts of 10 seconds or more.")
-    step = clip_len / 15.0
+    """Return only distinct high-signal moments (0-5), never quota-filling time slices."""
+    if duration < 10:
+        return []
     candidates = []
-    last_start = max(0.0, duration - clip_len)
-    starts = np.arange(0.0, last_start + 0.01, step)
-    for start in starts:
-        end = min(duration, float(start) + clip_len)
-        words = []
-        text_parts = []
-        for s in segments:
-            if s["end"] > start and s["start"] < end:
-                text_parts.append(s["text"])
-                words.extend(re.findall(r"[a-z']+", s["text"].lower()))
-        text = " ".join(text_parts)
-        if not words:
-            transcript_score = 0.0
+    for start in np.arange(0.0, max(0.0, duration - 11.0) + 0.01, 2.0):
+        end = min(duration, start + min(25.0, duration))
+        overlapping = [seg for seg in segments if seg["end"] > start and seg["start"] < end]
+        words = re.findall(r"[a-z']+", " ".join(seg["text"] for seg in overlapping).lower())
+        hype_hits = sum(1 for word in words if word in HYPE)
+        laugh_hits = sum(1 for word in words if word in {"haha", "hahaha", "lol", "lmao", "laugh", "laughing"})
+        density = len(words) / max(1.0, end - start)
+        speech_signal = min(1.0, density / 2.2 + hype_hits * 0.16 + laugh_hits * 0.25)
+        local = np.asarray(energy[max(0, int(start // 2)):min(len(energy), int(math.ceil(end / 2)))], dtype=np.float32)
+        if local.size:
+            mean_energy = float(np.mean(local))
+            peak = float(np.max(local))
+            variation = float(np.std(local))
+            energy_signal = min(1.0, mean_energy * 5.0)
+            peak_signal = min(1.0, peak * 3.0)
+            dynamic_signal = min(1.0, variation * 10.0)
         else:
-            hype_hits = sum(1 for w in words if w in HYPE)
-            density = len(words) / max(1.0, clip_len)
-            transcript_score = min(1.0, (hype_hits * 0.12) + (density / 7.0))
-        first = max(0, int(start // 2))
-        last = min(len(energy), int(math.ceil(end / 2)))
-        local = energy[first:last]
-        energy_score = min(1.0, float(np.mean(local)) * 5.0) if local else 0.0
-        peak_score = min(1.0, float(np.max(local)) * 3.0) if local else 0.0
-        # Heuristic highlight ranking: spoken excitement + audio energy.
-        score = 100.0 * (0.55 * transcript_score + 0.30 * energy_score + 0.15 * peak_score)
-        candidates.append({"start": float(start), "end": float(end), "score": score, "text": text})
-    candidates.sort(key=lambda x: x["score"], reverse=True)
+            energy_signal = peak_signal = dynamic_signal = 0.0
+        score = 100.0 * (0.42 * speech_signal + 0.24 * energy_signal + 0.22 * peak_signal + 0.12 * dynamic_signal)
+        candidates.append({"start": float(start), "end": float(end), "score": round(score, 2), "text": " ".join(seg["text"] for seg in overlapping)})
+    candidates.sort(key=lambda item: item["score"], reverse=True)
+    if not candidates or candidates[0]["score"] < 18.0:
+        log("No sufficiently strong highlight detected; refusing filler clips.")
+        return []
+    threshold = max(18.0, candidates[0]["score"] * 0.62)
     chosen = []
     for candidate in candidates:
-        if all(candidate["end"] <= item["start"] or candidate["start"] >= item["end"] for item in chosen):
-            chosen.append(candidate)
+        if candidate["score"] < threshold:
+            break
+        if any(not (candidate["end"] <= item["start"] or candidate["start"] >= item["end"]) for item in chosen):
+            continue
+        chosen.append(candidate)
         if len(chosen) == 5:
             break
-    if len(chosen) < 5:
-        # Guaranteed fallback: evenly spaced, non-overlapping windows.
-        # Short clips may have sparse speech, but should still produce five usable segments.
-        log("Scoring found fewer than five separated moments; using evenly spaced fallback windows.")
-        chosen = []
-        fallback_starts = np.linspace(0.0, last_start, 5)
-        for start in fallback_starts:
-            end = min(duration, float(start) + clip_len)
-            text_parts = [seg["text"] for seg in segments if seg["end"] > start and seg["start"] < end]
-            chosen.append({
-                "start": float(start),
-                "end": float(end),
-                "score": 0.0,
-                "text": " ".join(text_parts)
-            })
-    return sorted(chosen, key=lambda x: x["start"])
+    return sorted(chosen, key=lambda item: item["start"])
+
 
 def ass_time(seconds):
     cs = max(0, int(round(seconds * 100)))
