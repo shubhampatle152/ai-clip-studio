@@ -352,10 +352,14 @@ def main():
             except Exception as exc:
                 signal.alarm(0)
                 stop_heartbeat()
-                log(f"Job {job['id']} failed: {exc}")
+                log(f"Job {job['id']} stopped: {exc}")
                 try:
-                    update_job(job["id"], status="failed", error_message=str(exc)[:1500],
-                               current_stage="Processing failed", heartbeat_at=utc_now())
+                    current = supabase.table("jobs").select("status").eq("id", job["id"]).limit(1).execute().data or []
+                    if current and current[0].get("status") == "cancelled":
+                        log(f"Job {job['id']} cancellation confirmed.")
+                    else:
+                        update_job(job["id"], status="failed", error_message=str(exc)[:1500],
+                                   current_stage="Processing failed", heartbeat_at=utc_now())
                 except Exception as update_exc:
                     log(f"Could not mark job failed: {update_exc}")
         except Exception as exc:
