@@ -217,7 +217,7 @@ def choose_windows(segments, energy, duration, shout=None):
         words = re.findall(r"[a-z']+", transcript_text)
         hype_hits = sum(1 for word in words if word in HYPE)
         phrase_hits = sum(
-            len(re.findall(r"(?<!\\w)" + re.escape(phrase) + r"(?!\\w)", transcript_text))
+            len(re.findall(r"(?<!\w)" + re.escape(phrase) + r"(?!\w)", transcript_text))
             for phrase in ("oh my god", "oh shit", "no way", "what the hell", "lets go", "let's go", "maar diya")
         )
         laugh_hits = sum(1 for word in words if word in {"haha", "hahaha", "lol", "lmao", "laugh", "laughing"})
