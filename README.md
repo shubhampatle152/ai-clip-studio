@@ -1,35 +1,38 @@
 # AI Clip Studio
 
-AI-assisted video clipping workspace built with Next.js, Supabase and a separate processing worker.
+AI-assisted video clipping workspace built with Next.js, Supabase and a separate Railway worker.
 
-## Current status
+## Current processing pipeline
 
-- [x] Initial Next.js web app shell
-- [x] Responsive dark dashboard landing page
-- [ ] Supabase authentication and project history
-- [ ] Secure job creation API
-- [ ] Separate video-processing worker
-- [ ] AI highlight detection and transcription
-- [ ] 9:16 crop and animated captions
-- [ ] Clip gallery, previews and downloads
+- Private Supabase Storage uploads and authorized public direct-media URLs.
+- Best-effort public VOD ingestion for supported platforms (platform-side bot protection can prevent retrieval).
+- Faster-Whisper transcription with word-level timestamps.
+- Transcript and Hinglish reaction phrase signals, RMS audio energy and raised-voice detection.
+- OpenCV optical-flow motion and scene-change analysis on sampled low-resolution frames.
+- Face-aware / motion-aware focal point for 9:16 vertical framing.
+- Up to five non-overlapping 45-second highlights; weak moments are omitted instead of filling a quota.
+- Word-synchronised karaoke-style captions, MP4 previews and thumbnails.
+
+## Important limitations
+
+- Visual analysis is heuristic: motion and scene changes are not semantic gameplay understanding. It cannot reliably identify a kill, clutch, joke, or game event by itself.
+- Automatic chat-spike detection is not enabled. Twitch live chat requires broadcaster-authorized EventSub access; replay chat is not available as a general public VOD API.
+- Platform URLs can fail when the platform blocks server-side access. No login-wall, DRM or bot-protection bypass is performed.
+- Supabase Free Storage has a 50 MB global upload cap; the web form intentionally matches that limit.
+- The worker uses CPU Whisper by default. Very long sources can exceed available processing time, disk, or memory limits.
 
 ## Web app
 
-The Next.js app lives in `apps/web`.
+The Next.js app lives in `apps/web`. For Vercel, set the project Root Directory to `apps/web`.
 
-For Vercel, set the project **Root Directory** to `apps/web`.
+## Worker
 
-## Local setup
+The worker lives in `apps/worker`. Railway uses the repository-root `railway.json` and `apps/worker/Dockerfile`.
 
-1. Install Node.js 22 or newer.
-2. Open a terminal in `apps/web`.
-3. Run `npm install`.
-4. Copy `.env.example` to `.env.local`.
-5. Add your Supabase Project URL and Publishable Key to `.env.local`.
-6. Run `npm run dev`.
+Required server-only environment variables:
+- `SUPABASE_URL`
+- `SUPABASE_SERVICE_ROLE_KEY`
 
-Never put a Supabase Secret or service-role key in a `NEXT_PUBLIC_` variable or browser code.
+Optional processing variables include `WHISPER_MODEL`, `WHISPER_DEVICE`, `WHISPER_COMPUTE_TYPE`, `WORKER_CPU_THREADS`, `MAX_SOURCE_BYTES`, `WORKER_JOB_TIMEOUT_SECONDS` and `WORKER_COMMAND_TIMEOUT_SECONDS`.
 
-## Processing architecture
-
-Video processing will run in a separate worker service, not inside Vercel request functions. Only process videos the account owner owns or has permission to use, or content the platform explicitly permits the app to process.
+Never expose the Supabase service-role key in browser code or a `NEXT_PUBLIC_*` variable. Process only content you own or are authorized to use.
