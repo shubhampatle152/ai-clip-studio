@@ -56,7 +56,11 @@ def _validate_public_https_url(url):
 
 
 def download_platform_vod(url, target, max_bytes):
-    """Download a public VOD with yt-dlp; never supplies cookies or credentials."""
+    """Fetch a public VOD server-side into temporary worker storage.
+
+Users never download or upload the source manually. A temporary seekable copy
+is currently needed because ffmpeg cuts multiple non-contiguous highlight ranges.
+"""
     if not platform_for_url(url):
         raise RuntimeError("Only YouTube, Twitch and Kick public video links are supported.")
     output_template = str(target.parent / "platform-source.%(ext)s")
@@ -64,9 +68,10 @@ def download_platform_vod(url, target, max_bytes):
         "yt-dlp", "--ignore-config", "--no-warnings", "--no-progress",
         "--no-playlist", "--match-filter", "!is_live", "--no-cookies", "--no-cache-dir",
         "--socket-timeout", "30", "--retries", "2", "--fragment-retries", "2",
-        "--max-filesize", str(max_bytes), "--format",
-        "best[height<=720][ext=mp4]/best[height<=720]/best",
-        "--merge-output-format", "mp4", "--output", output_template, url,
+        "--max-filesize", str(max_bytes),
+        # Use the best format actually exposed by this specific video.
+        "--format", "best",
+        "--output", output_template, url,
     ]
     try:
         result = subprocess.run(
