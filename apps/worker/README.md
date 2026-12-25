@@ -25,7 +25,7 @@ Optional:
 3. Score 45-second candidate windows using transcript reactions, speech density, RMS energy, peaks, audio variation and raised-voice energy.
 4. Sample low-resolution video frames for optical-flow motion and scene-change signals.
 5. Detect a recurring face when possible; otherwise choose a stable motion focal point for vertical framing.
-6. Select up to five distinct candidates. Low-scoring or overlapping candidates are not used to pad the result.
+6. Select exactly five non-overlapping candidates with the highest total score; videos under 125 seconds are rejected.
 7. Render 1080x1920 MP4 clips with word-synchronised karaoke captions and thumbnails.
 
 ## Known limits
