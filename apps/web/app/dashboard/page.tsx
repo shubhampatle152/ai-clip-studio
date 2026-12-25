@@ -2,6 +2,7 @@ import Link from "next/link";
 import { redirect } from "next/navigation";
 import { ArrowLeft, Clapperboard, Download, Film, LoaderCircle, Video } from "lucide-react";
 import CancelJobButton from "./cancel-job-button";
+import ClipTools from "./clip-tools";
 import { createClient } from "@/lib/supabase/server";
 
 export const dynamic = "force-dynamic";
@@ -101,6 +102,7 @@ export default async function DashboardPage() {
                     <p className="text-sm font-semibold">{index + 1}. {clip.title || `Short ${index + 1}`}</p>
                     <p className="mt-1 text-xs text-slate-500">{Math.round(clip.duration_seconds ?? 0)} sec · Score {Math.round(clip.viral_score ?? 0)}</p>
                     {clip.caption_text ? <p className="mt-2 line-clamp-2 text-xs leading-5 text-slate-400">{clip.caption_text}</p> : null}
+                    <ClipTools clipId={clip.id} title={clip.title ?? ""} captionText={clip.caption_text ?? ""} />
                     {clip.downloadUrl ? <a href={clip.downloadUrl} className="mt-3 inline-flex w-full items-center justify-center gap-2 rounded-lg bg-violet-500 px-3 py-2.5 text-xs font-semibold text-white hover:bg-violet-400"><Download size={14}/> Download MP4</a> : <p className="mt-3 text-xs text-rose-300">Download link unavailable</p>}
                   </div>
                 </article>)}
