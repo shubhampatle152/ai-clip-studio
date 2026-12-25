@@ -10,7 +10,7 @@ AI-assisted video clipping workspace built with Next.js, Supabase and a separate
 - Transcript and Hinglish reaction phrase signals, RMS audio energy and raised-voice detection.
 - OpenCV optical-flow motion and scene-change analysis on sampled low-resolution frames.
 - Face-aware / motion-aware focal point for 9:16 vertical framing.
-- Up to five non-overlapping 45-second highlights; weak moments are omitted instead of filling a quota.
+- Exactly five non-overlapping highlights of 25-45 seconds (needs at least 125 seconds of footage); weaker moments get lower scores.
 - Word-synchronised karaoke-style captions, MP4 previews and thumbnails.
 
 ## Important limitations

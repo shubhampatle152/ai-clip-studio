@@ -2,6 +2,7 @@ import os
 import re
 import time
 import math
+import bisect
 import signal
 import threading
 from datetime import datetime, timezone
@@ -31,6 +32,8 @@ COMMAND_TIMEOUT_SECONDS = int(os.getenv("WORKER_COMMAND_TIMEOUT_SECONDS", "14400
 MAX_SOURCE_BYTES = int(os.getenv("MAX_SOURCE_BYTES", str(2 * 1024 * 1024 * 1024)))
 
 supabase = create_client(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY)
+CLIP_COUNT = 5
+MIN_CLIP_SECONDS = 25
 model = None
 heartbeat_stop = threading.Event()
 heartbeat_thread = None
@@ -291,12 +294,13 @@ def learned_feature_weights():
         return baseline
 
 def choose_windows(segments, energy, duration, shout=None, visual=None, learned_weights=None):
-    """Return only distinct high-signal moments (0-5), never quota-filling time slices."""
-    if duration < 25:
-        return []
+    """Return exactly CLIP_COUNT non-overlapping 25-45 second moments with the best total score."""
+    if duration < CLIP_COUNT * MIN_CLIP_SECONDS:
+        raise RuntimeError(f"Video is too short: {CLIP_COUNT} separate Shorts of at least {MIN_CLIP_SECONDS} seconds need {CLIP_COUNT * MIN_CLIP_SECONDS} seconds of footage.")
     candidates = []
-    window_size = min(45.0, duration)
-    for start in np.arange(0.0, max(0.0, duration - window_size) + 0.01, 2.0):
+    window_size = float(min(45, int(duration // CLIP_COUNT)))
+    step = 1.0 if duration < 300 else 2.0
+    for start in np.arange(0.0, duration - window_size + 0.01, step):
         end = min(duration, start + window_size)
         overlapping = [seg for seg in segments if seg["end"] > start and seg["start"] < end]
         transcript_text = " ".join(seg["text"] for seg in overlapping).lower()
@@ -349,21 +353,33 @@ def choose_windows(segments, energy, duration, shout=None, visual=None, learned_
         score = 100.0 * sum(float(weights[i]) * list(features.values())[i] for i in range(6))
         candidates.append({"start": float(start), "end": float(end), "score": round(score, 2),
                            "text": " ".join(seg["text"] for seg in overlapping), "features": features})
-    candidates.sort(key=lambda item: item["score"], reverse=True)
-    if not candidates or candidates[0]["score"] < 18.0:
-        log("No sufficiently strong highlight detected; refusing filler clips.")
-        return []
-    threshold = max(18.0, candidates[0]["score"] * 0.62)
-    chosen = []
-    for candidate in candidates:
-        if candidate["score"] < threshold:
-            break
-        if any(not (candidate["end"] <= item["start"] or candidate["start"] >= item["end"]) for item in chosen):
-            continue
-        chosen.append(candidate)
-        if len(chosen) == 5:
-            break
-    return sorted(chosen, key=lambda item: item["start"])
+    return best_distinct_windows(candidates, CLIP_COUNT)
+
+
+def best_distinct_windows(candidates, count):
+    """Pick `count` non-overlapping windows (sorted by start) with the highest total score."""
+    ends = [item["end"] for item in candidates]
+    previous = [bisect.bisect_right(ends, item["start"] + 1e-6) for item in candidates]
+    total = [0.0] * (len(candidates) + 1)
+    taken = []
+    for _ in range(count):
+        row = [-math.inf] * (len(candidates) + 1)
+        take = [False] * len(candidates)
+        for i, item in enumerate(candidates):
+            value = total[previous[i]] + item["score"]
+            take[i] = value > row[i]
+            row[i + 1] = value if take[i] else row[i]
+        total = row
+        taken.append(take)
+    if total[-1] == -math.inf:
+        raise RuntimeError(f"Could not find {count} separate moments in this video.")
+    chosen, i = [], len(candidates)
+    for take in reversed(taken):
+        while not take[i - 1]:
+            i -= 1
+        chosen.append(candidates[i - 1])
+        i = previous[i - 1]
+    return chosen[::-1]
 
 
 def ass_time(seconds):
@@ -444,11 +460,32 @@ def stop_heartbeat():
 
 def job_timeout_handler(signum, frame):
     raise TimeoutError(f"Processing exceeded {JOB_TIMEOUT_SECONDS} seconds and was stopped.")
+def resolve_platform_source(job):
+    """Pick the link to process. Returns (url, platform, duration, full_vod_needed)."""
+    primary = (job.get("source_url") or "").strip()
+    backup = (job.get("fallback_source_url") or "").strip()
+    platform = platform_for_url(primary)
+    if not platform:
+        return primary, None, None, False
+    try:
+        return primary, platform, platform_video_duration(primary), False
+    except Exception as primary_error:
+        if not backup or backup == primary:
+            log(f"Duration lookup failed; trying the full VOD importer: {primary_error}")
+            return primary, platform, None, True
+        log(f"Primary link failed; switching to the backup link: {primary_error}")
+        backup_platform = platform_for_url(backup)
+        if not backup_platform:
+            return backup, None, None, False
+        try:
+            return backup, backup_platform, platform_video_duration(backup), False
+        except Exception as backup_error:
+            raise RuntimeError(f"Primary source failed: {primary_error}. Backup source also failed: {backup_error}") from backup_error
+
+
 def process_job(job):
     job_id = job["id"]
     user_id = job["user_id"]
-    source_url = (job.get("source_url") or "").strip()
-    platform = platform_for_url(source_url)
     ensure_not_cancelled(job_id)
     start_heartbeat(job_id)
     previous_handler = signal.signal(signal.SIGALRM, job_timeout_handler)
@@ -458,16 +495,20 @@ def process_job(job):
             root = Path(temp)
             source = root / "source-video.mp4"
             wav = root / "audio.wav"
+            source_url, platform, duration, needs_full_vod = resolve_platform_source(job)
+            if source_url != (job.get("source_url") or "").strip():
+                job = {**job, "source_url": source_url, "fallback_source_url": None}
             if platform:
                 update_job(job_id, status="downloading", progress=5,
                            current_stage="Reading VOD duration and fetching audio only",
                            heartbeat_at=utc_now())
-                duration = platform_video_duration(source_url)
-                if duration < 25:
+                if duration is not None and duration < 25:
                     raise RuntimeError("Video is shorter than 25 seconds; there is not enough footage for a Short.")
                 audio_source = root / "source-audio"
                 full_vod_source = None
                 try:
+                    if needs_full_vod:
+                        raise RuntimeError("duration lookup failed")
                     download_platform_audio(source_url, audio_source, MAX_SOURCE_BYTES)
                     analysis_source = audio_source
                     log("Fast Mode: audio-only VOD import succeeded.")
@@ -509,8 +550,6 @@ def process_job(job):
                 log("Fast Mode: scoring audio, speech and transcript signals before any video-section download.")
 
             moments = choose_windows(segments, energy, duration, shout, visual, learned_feature_weights())
-            if not moments:
-                raise RuntimeError("No clear high-energy or interesting moment was detected. No filler clips were created.")
             ensure_not_cancelled(job_id)
             update_job(job_id, progress=45, current_stage=f"Selected {len(moments)} strong highlight(s)",
                        heartbeat_at=utc_now())
@@ -544,7 +583,7 @@ def process_job(job):
                             render_source = full_vod_fallback
                             seek_seconds = start_seconds
                     actual_duration = media_duration(render_source)
-                    if actual_duration < 25:
+                    if actual_duration < MIN_CLIP_SECONDS - 0.5:
                         raise RuntimeError(f"Selected section {index} is shorter than 25 seconds after platform trimming.")
                     clip_duration = min(clip_duration, actual_duration)
 
