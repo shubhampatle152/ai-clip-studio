@@ -757,7 +757,10 @@ def main():
                 continue
             log(f"Claimed job {job['id']}")
             try:
-                if job.get('clip_mode') == 'manual':\n                    process_manual_clip_job(job)\n                else:\n                    process_job(job)
+                if job.get('clip_mode') == 'manual':
+                    process_manual_clip_job(job)
+                else:
+                    process_job(job)
             except Exception as exc:
                 signal.alarm(0)
                 stop_heartbeat()
