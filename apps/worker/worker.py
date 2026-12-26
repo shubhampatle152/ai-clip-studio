@@ -444,6 +444,75 @@ def stop_heartbeat():
 
 def job_timeout_handler(signum, frame):
     raise TimeoutError(f"Processing exceeded {JOB_TIMEOUT_SECONDS} seconds and was stopped.")
+
+def process_manual_clip_job(job):
+    """Render one user-selected timestamp range without AI highlight selection."""
+    job_id, user_id = job["id"], job["user_id"]
+    start = float(job.get("manual_start_seconds") or 0)
+    end = float(job.get("manual_end_seconds") or 0)
+    if start < 0 or end <= start or end - start > 600:
+        raise RuntimeError("Invalid manual clip timestamp range (maximum 10 minutes).")
+    source_url = (job.get("source_url") or "").strip()
+    platform = platform_for_url(source_url)
+    ensure_not_cancelled(job_id)
+    start_heartbeat(job_id)
+    previous_handler = signal.signal(signal.SIGALRM, job_timeout_handler)
+    signal.alarm(JOB_TIMEOUT_SECONDS)
+    try:
+        with tempfile.TemporaryDirectory(prefix="manual-clip-") as temp:
+            root = Path(temp)
+            section = root / "exact-section.mp4"
+            update_job(job_id, status="downloading", progress=10,
+                       current_stage="Downloading only your selected timestamp range",
+                       heartbeat_at=utc_now())
+            if platform:
+                download_platform_section(source_url, start, end, section, MAX_SOURCE_BYTES)
+            else:
+                full = root / "source-video.mp4"
+                download_authorized_direct_url(source_url, full, MAX_SOURCE_BYTES)
+                duration = media_duration(full)
+                if end > duration:
+                    raise RuntimeError(f"End time exceeds video duration ({duration:.0f} seconds).")
+                run(["ffmpeg", "-y", "-ss", str(start), "-i", str(full), "-t", str(end-start),
+                     "-map", "0:v:0", "-map", "0:a?", "-c", "copy", str(section)])
+            ensure_not_cancelled(job_id)
+            actual = media_duration(section)
+            if actual < 5:
+                raise RuntimeError("The platform returned a clip shorter than 5 seconds.")
+            update_job(job_id, status="cropping", progress=55,
+                       current_stage="Rendering MP4 clip", heartbeat_at=utc_now())
+            output = root / "manual-clip.mp4"
+            run(["ffmpeg", "-y", "-i", str(section), "-map", "0:v:0", "-map", "0:a?",
+                 "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+                 "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", str(output)])
+            thumb = root / "thumb.jpg"
+            run(["ffmpeg", "-y", "-ss", str(min(1.0, actual/3)), "-i", str(output),
+                 "-frames:v", "1", "-q:v", "3", str(thumb)])
+            update_job(job_id, status="uploading", progress=85,
+                       current_stage="Saving your MP4 clip", heartbeat_at=utc_now())
+            video_path = f"{user_id}/{job_id}/manual-clip.mp4"
+            thumb_path = f"{user_id}/{job_id}/manual-clip.jpg"
+            supabase.storage.from_(OUTPUT_BUCKET).upload(video_path, output.read_bytes(),
+                file_options={"content-type": "video/mp4", "upsert": "true"})
+            supabase.storage.from_("clip-thumbnails").upload(thumb_path, thumb.read_bytes(),
+                file_options={"content-type": "image/jpeg", "upsert": "true"})
+            supabase.table("clips").insert({
+                "job_id": job_id, "user_id": user_id, "title": "Manual clip",
+                "description": "User-selected timestamp clip", "start_seconds": start,
+                "end_seconds": end, "duration_seconds": actual, "viral_score": 0,
+                "feature_vector": {}, "caption_text": "",
+                "caption_style": {"preset": "clean-white", "burned_in": False},
+                "video_path": video_path, "thumbnail_path": thumb_path, "status": "ready"
+            }).execute()
+            update_job(job_id, status="completed", progress=100,
+                       current_stage="Your exact MP4 clip is ready", error_message=None,
+                       heartbeat_at=utc_now())
+            log(f"Manual clip job {job_id} completed ({actual:.1f}s).")
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, previous_handler)
+        stop_heartbeat()
+
 def process_job(job):
     job_id = job["id"]
     user_id = job["user_id"]
@@ -688,7 +757,7 @@ def main():
                 continue
             log(f"Claimed job {job['id']}")
             try:
-                process_job(job)
+                if job.get('clip_mode') == 'manual':\n                    process_manual_clip_job(job)\n                else:\n                    process_job(job)
             except Exception as exc:
                 signal.alarm(0)
                 stop_heartbeat()
